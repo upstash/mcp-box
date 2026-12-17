@@ -63,7 +63,7 @@ mcp-box dashboard memory
 mcp-box dashboard memory --credentials
 ```
 
-![MCP Box dashboard showing example traffic, per-tool rate limits and enabled tools for the memory server](https://raw.githubusercontent.com/upstash/mcp-box/main/docs/assets/dashboard.png)
+![MCP Box dashboard showing example traffic, per-tool rate limits and enabled tools for the memory server](./docs/assets/dashboard.png)
 
 - Disable a tool to hide it from discovery and block direct calls.
 - Set a shared rate limit or a separate limit for each tool.
