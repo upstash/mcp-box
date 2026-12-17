@@ -1,0 +1,386 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { mkdir, readFile, writeFile, stat, symlink } from "node:fs/promises";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { plan, configEntry, quote, safeEnv } from "../dist/plan.js";
+import { withTemp, archive } from "../dist/source.js";
+import { launchScript, buildScript } from "../dist/launcher.js";
+import { load, save, forget, discover } from "../dist/access.js";
+import { managed, resolveEndpoint } from "../dist/boxes.js";
+
+const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+function run(...args) {
+  const env = { ...process.env, UPSTASH_BOX_API_KEY: "", MCP_BOX_TOKEN: "" };
+  return spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8" });
+}
+
+test("non-interactive usage and operational errors are machine-readable", () => {
+  const missing = run("remove", "sample", "--json");
+  assert.equal(missing.status, 2);
+  assert.match(JSON.parse(missing.stderr).error, /--yes/);
+  assert.equal(missing.stdout, "");
+  const noKey = run("--json", "list");
+  assert.equal(noKey.status, 1);
+  assert.match(JSON.parse(noKey.stderr).error, /UPSTASH_BOX_API_KEY/);
+  assert.equal(run("--help").status, 0);
+});
+test("dry-run separates server flags and requires no API key", () => {
+  const x = run(
+    "deploy",
+    "--json",
+    "--dry-run",
+    "--",
+    "npx",
+    "-y",
+    "@playwright/mcp@latest",
+    "--name",
+    "not-a-box-name",
+  );
+  assert.equal(x.status, 0, x.stderr);
+  const v = JSON.parse(x.stdout);
+  assert.equal(v.name, "playwright");
+  assert.equal(v.browser, true);
+  assert.equal(v.auth, "bearer");
+  assert.equal(x.stderr, "");
+});
+test("stdio configuration and env-file are selected explicitly and kept out of previews", async () =>
+  withTemp(async (temp) => {
+    const cfg = join(temp, "config.json"),
+      file = join(temp, "vars");
+    await writeFile(
+      cfg,
+      JSON.stringify({
+        mcpServers: {
+          app: {
+            command: "uvx",
+            args: ["service", "secret-arg"],
+            env: { KEY: "secret-a" },
+          },
+        },
+      }),
+    );
+    await writeFile(file, 'KEY=secret-b\nOTHER="secret-c"');
+    const x = run(
+      "deploy",
+      "--server",
+      "app",
+      "--config",
+      cfg,
+      "--env-file",
+      file,
+      "--json",
+      "--dry-run",
+    );
+    assert.equal(x.status, 0, x.stderr);
+    assert.doesNotMatch(x.stdout + x.stderr, /secret-/);
+    const p = JSON.parse(x.stdout);
+    assert.deepEqual(p.envKeys, ["KEY", "OTHER"]);
+    assert.equal(p.runtime, "python");
+    assert.deepEqual(
+      (
+        await plan(
+          undefined,
+          [],
+          { config: cfg, server: "app", envFile: file },
+          temp,
+        )
+      ).env,
+      { KEY: "secret-b", OTHER: "secret-c" },
+    );
+  }));
+test("refuse remote config, reserved credentials and unsafe shell environment names", () => {
+  assert.throws(
+    () =>
+      configEntry(
+        '{"mcpServers":{"test":{"url":"https://example.com"}}}',
+        "test",
+      ),
+    /stdio/,
+  );
+  for (const k of [
+    "UPSTASH_BOX_API_KEY",
+    "MCP_BOX_TOKEN",
+    "bad name",
+    "X; touch",
+  ])
+    assert.throws(() => safeEnv({ [k]: "value" }));
+});
+test("CLI rejects incompatible inputs before provisioning", async () => {
+  for (const args of [
+    ["deploy", "--port", "70000", "--", "node"],
+    ["deploy", "--name", "foo/bar", "--", "node"],
+    ["deploy", "abc", "--", "node"],
+    ["deploy", "--config", "foo"],
+    ["deploy", "https://notgithub.com/a/b"],
+  ]) {
+    const x = run("--json", ...args);
+    assert.equal(x.status, 1);
+    assert.doesNotMatch(JSON.parse(x.stderr).error, /UPSTASH_BOX_API_KEY/);
+  }
+});
+test("safe archive contains executable files and skips symlinks, credentials and ignored paths", async () =>
+  withTemp(async (tmp) => {
+    const dir = join(tmp, "test app");
+    await mkdir(join(dir, "sub"), { recursive: true });
+    for (const [f, body] of Object.entries({
+      ".gitignore": "private/\nignored\n",
+      "private.txt": "keep",
+      "sub/.gitignore": "nested",
+      "sub/nested": "skip",
+      ".mcpboxignore": "secret.txt",
+      ".env": "TOP_SECRET",
+      vars: "TOKEN=secret",
+      ".npmrc": "no",
+      id_rsa: "no",
+      "secret.txt": "no",
+      ignored: "no",
+      "sub/key.pem": "no",
+      "package.json": '{"bin":{"hello":"./cli.mjs"}}',
+    }))
+      await writeFile(join(dir, f), body);
+    await writeFile(join(dir, "cli.mjs"), "#!/usr/bin/env node\n", {
+      mode: 0o755,
+    });
+    await symlink("private.txt", join(dir, "sym"));
+    await symlink("sub", join(dir, "symlinked-dir"));
+    const p = await plan(dir, [], { envFile: join(dir, "vars") }, tmp);
+    assert.deepEqual(p.launch, ["node", "./cli.mjs"]);
+    assert.match(p.build, /npm install/);
+    assert.deepEqual(
+      p.files.sort(),
+      [
+        ".gitignore",
+        ".mcpboxignore",
+        "cli.mjs",
+        "package.json",
+        "private.txt",
+        "sub/.gitignore",
+      ].sort(),
+    );
+    const tar = join(tmp, "src.tgz");
+    await archive(dir, p.files, tar);
+    assert.match(
+      execFileSync("tar", ["-tzf", tar], { encoding: "utf8" }),
+      /cli.mjs/,
+    );
+    await assert.rejects(plan(dir, [], { subdir: "../out" }, tmp), /subdir/);
+    await assert.rejects(
+      plan(dir, [], { subdir: "symlinked-dir" }, tmp),
+      /symlink/,
+    );
+  }));
+test("Node lockfiles, build scripts and native HTTP overrides", async () =>
+  withTemp(async (tmp) => {
+    await writeFile(
+      join(tmp, "package.json"),
+      '{"scripts":{"start":"server","build":"tsc"}}',
+    );
+    await writeFile(join(tmp, "package-lock.json"), "{}");
+    const p = await plan(
+      tmp,
+      [],
+      { transport: "http", path: "/api/mcp", port: "4567", name: "web" },
+      tmp,
+    );
+    assert.match(p.build, /npm ci.*npm run build/);
+    assert.deepEqual(p.launch, ["npm", "start"]);
+    const script = launchScript(p, "site.example");
+    assert.match(script, /PORT=4567/);
+    assert.doesNotMatch(script, /mcp-proxy/);
+  }));
+test("Python scripts, manual overrides and paths with spaces", async () =>
+  withTemp(async (tmp) => {
+    await mkdir(join(tmp, "demo app"));
+    await writeFile(
+      join(tmp, "demo app", "pyproject.toml"),
+      '[project.scripts]\nserver = "m:main"\n',
+    );
+    const p = await plan(tmp, [], { subdir: "demo app" }, tmp);
+    assert.equal(p.summary.runtime, "python");
+    assert.deepEqual(p.launch, ["uv", "run", "--no-sync", "server"]);
+    assert.match(buildScript(p), /demo app'/);
+    const custom = await plan(
+      tmp,
+      [],
+      { build: "make", start: "serve --local" },
+      tmp,
+    );
+    assert.deepEqual(custom.launch, ["sh", "-c", "serve --local"]);
+  }));
+test("init script defers host detection until each boot and preserves literal arguments", async () => {
+  const arg = "value' $VAR $(echo bad)\n; cat";
+  const p = await plan(
+    undefined,
+    ["npx", "-y", "@playwright/mcp", arg],
+    {},
+    "",
+  );
+  const s = launchScript(p, "abc.box.upstash.dev");
+  assert.ok(s.includes("$(hostname -i"));
+  assert.ok(s.includes("127.0.0.1:9222"));
+  assert.ok(s.includes("browser-control.py browser"));
+  assert.ok(!s.includes("npm install"));
+  assert.equal(
+    execFileSync("sh", ["-c", `printf %s ${quote(arg)}`], { encoding: "utf8" }),
+    arg,
+  );
+  assert.equal(spawnSync("sh", ["-n"], { input: s }).status, 0);
+});
+test("credential ownership and replacement checks", async () =>
+  withTemp(async (dir) => {
+    const old = process.env.MCP_BOX_HOME;
+    process.env.MCP_BOX_HOME = dir;
+    try {
+      const id = "sample-1",
+        url = "https://demo.example";
+      await save(id, {
+        origin: url,
+        path: "/rpc",
+        token: "test-secret",
+        createdAt: 123,
+      });
+      assert.equal((await stat(join(dir, id + ".json"))).mode & 0o777, 0o600);
+      assert.equal((await load(id)).token, "test-secret");
+      const row = {
+        id,
+        labels: ["mcp-box", "mcp-v1", "port-3000"],
+        name: "mcp-box-demo",
+        status: "idle",
+      };
+      assert.ok(managed(row));
+      assert.ok(!managed({ ...row, labels: ["mcp-box"] }));
+      const p = { url, created_at: 123, port: 3000, bearer_token: true };
+      const box = { listPublicURLs: async () => ({ publicURLs: [p] }) };
+      assert.equal((await resolveEndpoint(row, box)).url, url + "/rpc");
+      p.created_at++;
+      await assert.rejects(resolveEndpoint(row, box), /changed/);
+      await forget(id);
+      await assert.rejects(readFile(join(dir, id + ".json")), /ENOENT/);
+    } finally {
+      if (old === undefined) delete process.env.MCP_BOX_HOME;
+      else process.env.MCP_BOX_HOME = old;
+    }
+  }));
+test("MCP discovery follows pagination and sends bearer auth", async (t) => {
+  const calls = [];
+  const s = createServer(async (req, res) => {
+    if (req.headers.authorization !== "Bearer access")
+      return res.writeHead(401).end();
+    if (req.method !== "POST") return res.writeHead(405).end();
+    let body = "";
+    for await (const c of req) body += c;
+    const { method, params, id } = JSON.parse(body);
+    calls.push(method);
+    if (id === undefined) return res.writeHead(202).end();
+    const result =
+      method === "initialize"
+        ? {
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "demo", version: "1" },
+          }
+        : {
+            tools: [
+              {
+                name: params?.cursor ? "two" : "one",
+                inputSchema: { type: "object" },
+              },
+            ],
+            nextCursor: params?.cursor ? undefined : "more",
+          };
+    res
+      .writeHead(200, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
+  t.after(() => s.close());
+  const r = await discover({
+    url: `http://127.0.0.1:${s.address().port}/mcp`,
+    token: "access",
+  });
+  assert.deepEqual(
+    r.tools.map((t) => t.name),
+    ["one", "two"],
+  );
+  assert.equal(calls.filter((m) => m === "tools/list").length, 2);
+});
+test("server.json selects the checked-out workspace instead of installing a registry version", async () =>
+  withTemp(async (dir) => {
+    await mkdir(join(dir, "pkg"));
+    await writeFile(
+      join(dir, "server.json"),
+      JSON.stringify({
+        packages: [
+          { registryType: "npm", identifier: "@org/mcp", version: "0.0.1" },
+        ],
+      }),
+    );
+    await writeFile(join(dir, "package.json"), '{"private":true}');
+    await writeFile(
+      join(dir, "pkg/package.json"),
+      '{"name":"@org/mcp","bin":"cli.js"}',
+    );
+    const p = await plan(dir, [], {}, dir);
+    assert.equal(p.source.subdir, "pkg");
+    assert.deepEqual(p.launch, ["node", "cli.js"]);
+  }));
+test("auto selects HTTP when passed a native transport flag", async () => {
+  const p = await plan(
+    undefined,
+    ["npx", "server", "--transport", "http"],
+    {},
+    "",
+  );
+  assert.equal(p.summary.transport, "http");
+  await assert.rejects(
+    plan(undefined, ["echo"], { path: "//host" }, ""),
+    /absolute path/,
+  );
+});
+
+test("a failed build rolls back only the Box allocated by the current deployment", async (t) => {
+  const { Box } = await import("@upstash/box");
+  const { deploy } = await import("../dist/boxes.js");
+  const old = process.env.UPSTASH_BOX_API_KEY;
+  process.env.UPSTASH_BOX_API_KEY = "unit-test-only";
+  t.after(() => {
+    if (old === undefined) delete process.env.UPSTASH_BOX_API_KEY;
+    else process.env.UPSTASH_BOX_API_KEY = old;
+  });
+  const removed = [];
+  t.mock.method(Box, "list", async () => [
+    {
+      id: "other",
+      name: "mcp-box-existing",
+      labels: ["mcp-box", "mcp-v1"],
+      status: "idle",
+    },
+  ]);
+  const create = t.mock.method(Box, "create", async () => ({
+    id: "disposable",
+    exec: { command: async () => ({ exitCode: 1, stderr: "fixture failed" }) },
+    delete: async () => removed.push("disposable"),
+  }));
+  await withTemp(async (tmp) => {
+    const p = await plan(
+      undefined,
+      ["node", "cli.js"],
+      { name: "existing" },
+      tmp,
+    );
+    await assert.rejects(
+      deploy(p, tmp, () => {}),
+      /already exists/,
+    );
+    assert.equal(create.mock.calls.length, 0);
+    p.summary.name = "new-server";
+    await assert.rejects(
+      deploy(p, tmp, () => {}),
+      /fixture failed/,
+    );
+    assert.deepEqual(removed, ["disposable"]);
+  });
+});

@@ -1,0 +1,42 @@
+{
+  "name": "@upstash/mcp-box",
+  "version": "0.1.0",
+  "description": "Deploy local and GitHub MCP servers to your own Upstash Box.",
+  "type": "module",
+  "bin": {
+    "mcp-box": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:integration": "npm run build && node --test test/integration.mjs",
+    "lint": "tsc --noEmit && prettier --check src test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@upstash/box": "^0.8.3",
+    "commander": "^14.0.3",
+    "ignore": "^7.0.18",
+    "tar-stream": "^3.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/tar-stream": "^3.1.5",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
+  }
+}
