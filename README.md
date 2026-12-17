@@ -1,104 +1,82 @@
-# @upstash/mcp-box
+# MCP Box
 
-Run an MCP server from GitHub, your computer, or an existing stdio command in **your own Upstash Box**. The CLI builds it, registers its startup command, protects the public URL, and tests MCP discovery. Everything runs on your machine and the Box you create. There is no separate control service, AI key, or hosted dashboard.
+Deploy an MCP server to your own [Upstash Box](https://upstash.com/docs/box/overall/quickstart) and connect to it over Streamable HTTP. The CLI builds the server, protects its URL with a bearer token and checks tool discovery. A request wakes a sleeping Box.
 
-## Try it from source
+Use a local project, GitHub repository, stdio command or Claude-style config. The CLI is noninteractive. The optional dashboard runs in the same Box. You only need a Box account and the credentials your server requires.
 
-Use Node.js 22.13+ and Git. Set `UPSTASH_BOX_API_KEY` in your shell or CI secret store. A dry run works without a key. A live deployment uses your Upstash account and may incur [compute and storage charges](https://upstash.com/pricing/box).
+## Quickstart
+
+Use Node.js 22.13 or later and npm. GitHub sources also require Git.
 
 ```sh
-npm ci
-npm run build
-node dist/cli.js deploy --dry-run --name memory -- npx -y @modelcontextprotocol/server-memory@2.2.3
-node dist/cli.js deploy --name memory -- npx -y @modelcontextprotocol/server-memory@2.2.3
-node dist/cli.js tools memory
-node dist/cli.js test memory --sleep
-node dist/cli.js connect memory --client claude
+npm install -g @upstash/mcp-box
+mcp-box deploy --dry-run --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
 ```
 
-The last command adds the authenticated endpoint to Claude Code in the current project. Start a new Claude Code session in the same directory and open `/mcp`. To make the CLI executable available locally, run `npm link` after building. The examples below use the installed `mcp-box` command.
-
-## Deploy
-
-Choose one input per deployment. Place CLI options before `--`. Everything that follows is the remote process and its arguments.
+The preview works without a key. For a live deployment, set `UPSTASH_BOX_API_KEY` in your environment. Deployments may incur [compute and storage charges](https://upstash.com/pricing/box).
 
 ```sh
-mcp-box deploy https://github.com/microsoft/playwright-mcp --name playwright
-mcp-box deploy https://github.com/upstash/context7 --subdir packages/mcp
+mcp-box deploy --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
+mcp-box tools memory
+mcp-box connect memory --client claude
+```
+
+Start Claude Code in the same project and open `/mcp`. The registration uses local scope by default. To check a fresh connection after pausing this example, run `mcp-box test memory --sleep`. Pausing interrupts active work.
+
+To try an unpublished checkout, run `npm ci`, `npm run build` and `npm link` in the repository first.
+
+## Deploy your own server
+
+Run `mcp-box deploy` in your project root. It works exactly like `mcp-box deploy .`. Each example below is a separate deployment.
+
+```sh
+mcp-box deploy
 mcp-box deploy ./my-server --env-file ./runtime.env
-mcp-box deploy --name time -- uvx mcp-server-time
+mcp-box deploy https://github.com/modelcontextprotocol/servers --subdir src/everything
 mcp-box deploy --config ./mcp.json --server memory
+mcp-box deploy --name time -- uvx mcp-server-time
 ```
 
-| Input | How it works |
-| --- | --- |
-| GitHub repository | Uses local Git to fetch the repository into a temporary directory. Pass `--ref` to pin a commit, tag or branch. Private repositories need working non-interactive HTTPS credentials on this machine. Git history and Git credentials stay local. |
-| Directory | Archives your working tree, including uncommitted files. Use `--subdir` to change the working directory within the upload. |
-| Command | Runs the specified program inside the Box. Your local files, executables, paths, devices and environment do not transfer automatically. |
-| JSON config | Selects one entry under `mcpServers` with `command`, optional `args` and string `env` values. Existing remote URLs are not executable commands. Use literal values or `--env-file` overrides. |
+Use `--dry-run --json` to preview the source, runtime, build and warnings. Place CLI flags before `--`. Only deploy trusted code. Review [file exclusions, private repositories, build overrides and authentication](docs/deployment.md) before uploading a working tree.
 
-### Detection and overrides
+## Manage tools
 
-For Node projects, the CLI uses npm or pnpm, honors lockfiles, runs a build script when available and prefers the package binary over the start script. A root `server.json` can identify an npm workspace. Python projects with a `[project.scripts]` entry use uv. Use `--build` and `--start` for custom repositories. These are shell commands executed inside your Box. A custom build replaces both install and build.
+Add `--dashboard` when deploying. Run `mcp-box dashboard memory` to get the dashboard URL. Use `mcp-box dashboard memory --credentials` in a private terminal for the generated login. The dashboard password and MCP bearer token are separate.
 
-The default transport is stdio. An explicit HTTP transport argument or `--path` selects native HTTP in auto mode. Explicit `--transport stdio` or `--transport http` takes precedence. Native HTTP servers must bind to `0.0.0.0` on the selected port. They receive `PORT`, `HOST` and `MCP_BOX_ORIGIN`. The CLI cannot infer every framework's flags or OAuth settings.
+![MCP Box dashboard showing example traffic, per-tool rate limits and enabled tools for the memory server](https://raw.githubusercontent.com/upstash/mcp-box/main/docs/assets/dashboard.png)
+
+Disable a tool to hide it from discovery and block direct calls. Set server and per-tool limits or inspect calls under **Activity**. The [dashboard](docs/dashboard.md) stores settings and history on disk and starts with the server on wake. Redis counters are optional. Use [`--server-auth --dashboard`](docs/deployment.md#server-managed-oauth) for HTTP servers that host their own OAuth endpoints or use an external provider. Users sign in through their MCP client. For a custom login page on the server, add its exact path with `--allow-route /login`. The dashboard learns the tools that each authenticated client lists.
+
+## Use the agent skill
+
+The [MCP Box skill](skills/mcp-box/SKILL.md) helps an agent plan a deployment, test the endpoint and troubleshoot failures. Install the CLI first. From the project where you want to use the skill, run the [Skills CLI](https://github.com/vercel-labs/skills).
 
 ```sh
-mcp-box deploy ./api --name api --transport http --port 8080 --path /api/mcp \
-  --build 'npm ci && npm run build' --start 'node dist/server.js'
+npx skills add upstash/mcp-box --skill mcp-box --agent claude-code
 ```
 
-Use `--runtime` to select an image, `--size` to change capacity, and `--keep-alive` for always-on billing. Playwright MCP and Chrome DevTools MCP automatically request a browser when recognized. Their default launch scripts start Box-managed Chromium and use loopback CDP. Custom start commands must configure their own connection. Use `--browser` to provision the browser image explicitly.
+For Codex, use `--agent codex`. For a local checkout, replace `upstash/mcp-box` with its absolute path. Try asking “Use the mcp-box skill to inspect this project and preview a deployment with a dashboard. Stop before creating a Box.”
 
-### What survives sleep
+## Debug with the Upstash MCP server
 
-Each deployment owns one labeled Box. The app lives in `/workspace/home/app`. Scripts and metadata live in `/workspace/home/.mcp-box`. The init command is `exec sh /workspace/home/.mcp-box/start.sh`. It runs on resume. For stdio the script starts [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy) in stateless mode and launches the server as a subprocess. The gateway, build output and package caches stay on disk. Pin package versions for repeatable deployments.
-
-A [Box public URL](https://upstash.com/docs/box/overall/preview) wakes a paused Box on request. Files survive a restart. In-memory sessions, browser tabs and in-flight work may be lost. The sleep test checks a fresh MCP connection and tool discovery. A successful listing does not guarantee that every tool has working provider credentials.
-
-## Manage a deployment
+For deeper Box diagnostics, optionally connect Claude Code to the [Upstash MCP server](https://github.com/upstash/upstash-mcp-server). This is a separate management connection. The `features=box` filter shows Box tools. Choose the account and permissions carefully when [signing in](https://upstash.com/docs/agent-resources/mcp).
 
 ```sh
-mcp-box list --json
-mcp-box inspect memory
-mcp-box url memory
-mcp-box tools memory --describe read_graph
-mcp-box logs memory --lines 50
-mcp-box logs memory --follow
-mcp-box pause memory
-mcp-box resume memory
-mcp-box test memory
-mcp-box connect memory --client claude --scope user --as remote-memory
+claude mcp add --scope user --transport http upstash 'https://mcp.upstash.com/mcp?features=box'
+mcp-box inspect memory --json
 ```
 
-`list` uses Box labels. Logs, tool queries and tests can wake the server. Inspecting a custom endpoint on a second machine may need to read its metadata from disk. Claude Code must support `claude mcp add-json` via stdin. Registration uses local scope by default and leaves existing entries intact.
+Use the returned `id` in a prompt like “Check the status, memory usage and init command for Box <id>. Explain why it may be failing on wake. Keep the investigation read-only and omit secrets.”
 
-To clean up the quickstart, remove the client entry from the same project, then delete the Box. Deletion permanently removes the deployment's files and URL.
+See [operations](docs/operations.md) for logs, safe startup changes, sleep tests and automation.
+
+## Clean up
+
+Remove the example from Claude Code in the same project, then permanently delete its Box, files and URLs.
 
 ```sh
 claude mcp remove memory --scope local
 mcp-box remove memory --yes
 ```
 
-All operations are non-interactive. Use `--json` for one JSON result on stdout or a JSON error on stderr. Follow mode emits a record per update. Exit codes are 0 for success, 1 for an operational or validation error, and 2 for CLI syntax errors.
-
-## Access and secrets
-
-- Deploy code you trust. Installation scripts run in the Box. Only pass credentials the server needs. Keep secrets out of command arguments, which can appear in process listings and logs.
-- By default Box protects the URL with a bearer token. The CLI saves it in `~/.mcp-box/<box-id>.json` with mode 0600. Override the directory with `MCP_BOX_HOME`. Claude registration places the bearer header in your private Claude configuration. Treat both locations as secrets.
-- From a different machine use the same Box account and provide the deployment's URL token through `MCP_BOX_TOKEN`. Box returns a token only on URL creation. Listing deployments does not recover it.
-- `--public` disables Box URL authentication and lets anyone reach the service. Reserve this for intentionally public servers or native servers that authenticate requests themselves. A native HTTP bearer challenge is reported as `needs-authentication`. Finish OAuth inside the client. The CLI does not manage provider OAuth tokens.
-- Review your upload before deployment. The CLI skips symlinks, Git metadata, local dependencies, common credentials, dotenv files, and the selected env file. Local sources honor .gitignore rules. Use a root `.mcpboxignore` for additional exclusions. Uploads are limited to 100 MiB and 20,000 files. Subdirectory selection still includes the rest of the repository for workspace dependencies.
-- Selected config and env-file values are stored in a private startup file in the Box and passed to the running server. They are available to code running as the Box user. Treat server logs as potentially sensitive.
-
-## Development
-
-```sh
-npm test
-npm run lint
-npm pack
-```
-
-`npm run test:integration` uses your Box key to create real temporary deployments and exercise authenticated HTTP, disk persistence, browser navigation and Python tools. The suite deletes its own test Boxes. Check the Box console if a test run is interrupted.
-
-MIT licensed.
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

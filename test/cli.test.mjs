@@ -27,6 +27,45 @@ test("non-interactive usage and operational errors are machine-readable", () => 
   assert.match(JSON.parse(noKey.stderr).error, /UPSTASH_BOX_API_KEY/);
   assert.equal(run("--help").status, 0);
 });
+test("deploy defaults to . only when no other input is selected", async () =>
+  withTemp(async (cwd) => {
+    await writeFile(
+      join(cwd, "package.json"),
+      JSON.stringify({ name: "demo", bin: "index.js" }),
+    );
+    await writeFile(join(cwd, "index.js"), "");
+    await writeFile(
+      join(cwd, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { demo: { command: "uvx", args: ["demo"] } },
+      }),
+    );
+    const preview = (...args) =>
+      JSON.parse(
+        execFileSync(
+          process.execPath,
+          [cli, "deploy", "--dry-run", "--json", ...args],
+          { cwd, encoding: "utf8", env: { PATH: process.env.PATH } },
+        ),
+      );
+    for (const flags of [[], ["--dashboard", "--start", "node index.js"]]) {
+      const implicit = preview(...flags);
+      assert.equal(implicit.source, "local");
+      assert.equal(implicit.fileCount, 2);
+      assert.deepEqual(implicit, preview(".", ...flags));
+    }
+    for (const [source, ...flags] of [
+      ["config", "--config", "mcp.json", "--server", "demo"],
+      ["command", "--", "uvx", "demo"],
+    ]) {
+      const result = preview(...flags);
+      assert.equal(result.source, source);
+      assert.equal(result.fileCount, 0);
+    }
+    const empty = run("deploy", "--dry-run", "--json", "--");
+    assert.equal(empty.status, 1);
+    assert.match(JSON.parse(empty.stderr).error, /Missing executable/);
+  }));
 test("dry-run separates server flags and requires no API key", () => {
   const x = run(
     "deploy",
@@ -38,14 +77,77 @@ test("dry-run separates server flags and requires no API key", () => {
     "@playwright/mcp@latest",
     "--name",
     "not-a-box-name",
+    "--browser",
+    "firefox",
   );
   assert.equal(x.status, 0, x.stderr);
   const v = JSON.parse(x.stdout);
   assert.equal(v.name, "playwright");
-  assert.equal(v.browser, true);
+  assert.equal(v.browser, false);
   assert.equal(v.auth, "bearer");
   assert.equal(x.stderr, "");
 });
+test("only the Box option before -- enables browser provisioning", () => {
+  const x = run(
+    "deploy",
+    "--json",
+    "--dry-run",
+    "--browser",
+    "--",
+    "npx",
+    "-y",
+    "@example/mcp@1.0.0",
+  );
+  assert.equal(x.status, 0, x.stderr);
+  const v = JSON.parse(x.stdout);
+  assert.equal(v.name, "example");
+  assert.equal(v.browser, true);
+});
+test("package identity never changes the launch command or provisions a browser", async () => {
+  for (const pkg of [
+    "@playwright/mcp@latest",
+    "chrome-devtools-mcp@1.16.0",
+    "@example/mcp",
+  ]) {
+    const command = ["npx", "-y", pkg, "--port", "9001"];
+    const standard = await plan(undefined, [...command], {}, "");
+    const enabled = await plan(undefined, [...command], { browser: true }, "");
+    assert.equal(standard.summary.browser, false);
+    assert.equal(enabled.summary.browser, true);
+    assert.deepEqual(standard.launch, command);
+    assert.deepEqual(enabled.launch, command);
+    const script = launchScript(standard, "site.example");
+    assert.equal(launchScript(enabled, "site.example"), script);
+    assert.doesNotMatch(
+      script,
+      /browser-control|9222|--browserUrl|--cdp-endpoint|--no-usage-statistics/,
+    );
+  }
+});
+test("source manifests and imported configs use the same browser defaults as direct commands", async () =>
+  withTemp(async (dir) => {
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "@playwright/mcp", bin: "cli.js" }),
+    );
+    const source = await plan(dir, [], {}, dir);
+    assert.equal(source.summary.browser, false);
+    assert.deepEqual(source.launch, ["node", "cli.js"]);
+    const config = join(dir, "config.json");
+    const args = [
+      "-y",
+      "chrome-devtools-mcp",
+      "--browserUrl",
+      "http://127.0.0.1:1234",
+    ];
+    await writeFile(
+      config,
+      JSON.stringify({ mcpServers: { demo: { command: "npx", args } } }),
+    );
+    const imported = await plan(undefined, [], { config, server: "demo" }, dir);
+    assert.equal(imported.summary.browser, false);
+    assert.deepEqual(imported.launch, ["npx", ...args]);
+  }));
 test("stdio configuration and env-file are selected explicitly and kept out of previews", async () =>
   withTemp(async (temp) => {
     const cfg = join(temp, "config.json"),
@@ -212,16 +314,10 @@ test("Python scripts, manual overrides and paths with spaces", async () =>
   }));
 test("init script defers host detection until each boot and preserves literal arguments", async () => {
   const arg = "value' $VAR $(echo bad)\n; cat";
-  const p = await plan(
-    undefined,
-    ["npx", "-y", "@playwright/mcp", arg],
-    {},
-    "",
-  );
+  const p = await plan(undefined, ["npx", "-y", "@example/mcp", arg], {}, "");
   const s = launchScript(p, "abc.box.upstash.dev");
   assert.ok(s.includes("$(hostname -i"));
-  assert.ok(s.includes("127.0.0.1:9222"));
-  assert.ok(s.includes("browser-control.py browser"));
+  assert.ok(s.includes(quote(arg)));
   assert.ok(!s.includes("npm install"));
   assert.equal(
     execFileSync("sh", ["-c", `printf %s ${quote(arg)}`], { encoding: "utf8" }),
@@ -264,7 +360,8 @@ test("credential ownership and replacement checks", async () =>
       else process.env.MCP_BOX_HOME = old;
     }
   }));
-test("MCP discovery follows pagination and sends bearer auth", async (t) => {
+test("MCP discovery follows long lists, deduplicates names and rejects loops with bearer auth", async (t) => {
+  let loop = false;
   const calls = [];
   const s = createServer(async (req, res) => {
     if (req.headers.authorization !== "Bearer access")
@@ -275,6 +372,8 @@ test("MCP discovery follows pagination and sends bearer auth", async (t) => {
     const { method, params, id } = JSON.parse(body);
     calls.push(method);
     if (id === undefined) return res.writeHead(202).end();
+    const page = Number(params?.cursor ?? 0);
+    const tool = { name: "item_" + page, inputSchema: { type: "object" } };
     const result =
       method === "initialize"
         ? {
@@ -283,13 +382,8 @@ test("MCP discovery follows pagination and sends bearer auth", async (t) => {
             serverInfo: { name: "demo", version: "1" },
           }
         : {
-            tools: [
-              {
-                name: params?.cursor ? "two" : "one",
-                inputSchema: { type: "object" },
-              },
-            ],
-            nextCursor: params?.cursor ? undefined : "more",
+            tools: [tool, tool],
+            nextCursor: loop ? "1" : page < 101 ? String(page + 1) : undefined,
           };
     res
       .writeHead(200, { "Content-Type": "application/json" })
@@ -297,15 +391,18 @@ test("MCP discovery follows pagination and sends bearer auth", async (t) => {
   });
   await new Promise((ok) => s.listen(0, "127.0.0.1", ok));
   t.after(() => s.close());
-  const r = await discover({
+  const endpoint = {
     url: `http://127.0.0.1:${s.address().port}/mcp`,
     token: "access",
-  });
+  };
+  const r = await discover(endpoint);
   assert.deepEqual(
     r.tools.map((t) => t.name),
-    ["one", "two"],
+    Array.from({ length: 102 }, (_, i) => "item_" + i),
   );
-  assert.equal(calls.filter((m) => m === "tools/list").length, 2);
+  assert.equal(calls.filter((m) => m === "tools/list").length, 102);
+  loop = true;
+  await assert.rejects(discover(endpoint), /Invalid tool pagination/);
 });
 test("server.json selects the checked-out workspace instead of installing a registry version", async () =>
   withTemp(async (dir) => {

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>MCP Box</title>
+    <link rel="stylesheet" href="/dashboard.css" />
+    <script defer src="/dashboard.js"></script>
+  </head>
+  <body>
+    <svg aria-hidden="true" class="sprite" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="3" />
+        <path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" />
+      </symbol>
+      <symbol id="refresh" viewBox="0 0 24 24">
+        <path d="M20 10a8.5 8.5 0 1 0-.7 6M20 4v6h-6" />
+      </symbol>
+      <symbol id="sliders" viewBox="0 0 24 24">
+        <path d="M3 7h5m5 0h8M3 17h10m5 0h3" />
+        <circle cx="10.5" cy="7" r="2.5" />
+        <circle cx="15.5" cy="17" r="2.5" />
+      </symbol>
+      <symbol id="search" viewBox="0 0 24 24">
+        <circle cx="10" cy="10" r="7" />
+        <path d="m15 15 6 6" />
+      </symbol>
+      <symbol id="time" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3 2" />
+      </symbol>
+      <symbol id="tool" viewBox="0 0 24 24">
+        <path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16" />
+      </symbol>
+      <symbol id="edit" viewBox="0 0 24 24">
+        <path d="m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1zM14 6l4 4" />
+      </symbol>
+      <symbol id="pulse" viewBox="0 0 24 24">
+        <path d="M2 12h5l3-8 4 16 3-8h5" />
+      </symbol>
+      <symbol id="close" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" />
+      </symbol>
+    </svg>
+    <header>
+      <div class="wrap top">
+        <div class="brand">
+          <svg viewBox="0 0 32 34" width="24" height="26" aria-hidden="true">
+            <path fill="#00bb83" d="M16 1 31 9 16 17 1 9Z" />
+            <path fill="#067752" d="m1 12 13.5 7.2V33L1 25.5Z" />
+            <path fill="#009a70" d="M31 12 17.5 19.2V33L31 25.5Z" /></svg
+          >MCP Box
+        </div>
+        <span class="crumb">Dashboard</span>
+        <div class="right">
+          <span id="updated"></span
+          ><button
+            id="reload"
+            title="Refresh data and discover tools as a basic client"
+            aria-label="Refresh data and discover tools"
+          >
+            <svg class="i"><use href="#refresh" /></svg>Refresh
+          </button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div id="problem" role="alert" hidden></div>
+      <p id="loading" role="status">Loading dashboard…</p>
+      <section id="content" hidden>
+        <div class="intro">
+          <div>
+            <div class="title">
+              <h1 id="name"></h1>
+              <span class="live">Running</span>
+            </div>
+            <div class="meta" id="meta"></div>
+          </div>
+          <div class="actions">
+            <button id="copy-url">
+              <svg class="i"><use href="#copy" /></svg>Copy MCP URL</button
+            ><button class="dark" id="server-limit">
+              <svg class="i"><use href="#sliders" /></svg
+              ><span id="limit-label">Rate limit</span>
+            </button>
+          </div>
+        </div>
+        <section class="panel traffic" aria-label="Last 24 hours">
+          <div class="metrics">
+            <div class="volume">
+              <span>Tool calls <span class="range">24h</span></span
+              ><strong id="calls"></strong>
+              <div id="spark" aria-hidden="true"></div>
+            </div>
+            <div><span>Blocked</span><strong id="blocked"></strong></div>
+            <div><span>Errors</span><strong id="errors"></strong></div>
+            <div><span>Avg. latency</span><strong id="latency"></strong></div>
+          </div>
+        </section>
+        <div class="tabs">
+          <div class="tab-controls" role="group" aria-label="View">
+            <button id="tools-tab" aria-pressed="true">
+              <svg class="i"><use href="#tool" /></svg>Tools
+              <span id="count"></span></button
+            ><button id="activity-tab" aria-pressed="false">
+              <svg class="i"><use href="#pulse" /></svg>Activity
+            </button>
+          </div>
+          <label class="search"
+            ><svg class="i"><use href="#search" /></svg
+            ><input
+              type="search"
+              placeholder="Search tools"
+              aria-label="Search tools"
+              id="filter"
+          /></label>
+        </div>
+        <div id="history" class="panel" hidden>
+          <div class="chart-head">
+            <div class="legend">
+              <span>Successful</span><span>Blocked</span><span>Errors</span>
+            </div>
+            <div class="period">
+              <svg class="i"><use href="#time" /></svg>Last 24 hours
+            </div>
+          </div>
+          <div id="chart" role="img" aria-label="Hourly tool call volume"></div>
+        </div>
+        <div class="panel">
+          <div id="catalog">
+            <div id="lists" role="group" aria-label="Tool lists">
+              <button data-list="tools">Latest list</button>
+              <button data-list="otherTools">Other clients</button>
+              <button data-list="inactiveTools">Inactive</button>
+            </div>
+          </div>
+          <table id="table" aria-label="Tools">
+            <thead></thead>
+            <tbody></tbody>
+          </table>
+          <div id="empty" role="status" hidden></div>
+        </div>
+        <footer>
+          <span id="summary"></span><span id="discovery" role="status"></span
+          ><span id="storage"></span>
+        </footer>
+      </section>
+    </main>
+    <dialog
+      id="limits"
+      aria-labelledby="dialog-title"
+      aria-describedby="target hint"
+    >
+      <form id="form">
+        <div class="dialog-top">
+          <h2 id="dialog-title">Rate limit</h2>
+          <button
+            type="button"
+            class="square"
+            id="close-modal"
+            aria-label="Close"
+          >
+            <svg class="i"><use href="#close" /></svg>
+          </button>
+        </div>
+        <p id="target"></p>
+        <label for="rate">Calls per minute</label>
+        <input
+          type="number"
+          id="rate"
+          aria-describedby="hint"
+          placeholder="Unlimited"
+          min="1"
+          max="999999"
+          step="1"
+          inputmode="numeric"
+        />
+        <p id="hint"></p>
+        <div class="dialog-actions">
+          <button type="button" id="clear">Remove limit</button
+          ><button type="submit" class="dark">Save limit</button>
+        </div>
+        <div role="alert" id="form-error"></div>
+      </form>
+    </dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

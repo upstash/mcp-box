@@ -1,24 +1,50 @@
+import { version } from "./version.js";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { checkResourceAllowed } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
+import {
+  buildDiscoveryUrls,
+  extractWWWAuthenticateParams,
+} from "@modelcontextprotocol/sdk/client/auth.js";
+import { OAuthProtectedResourceMetadataSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { optionalFile } from "./source.js";
 
 const stored = z.object({
   origin: z.string(),
+  serverAuth: z.boolean().optional(),
   path: z.string(),
   token: z.string().optional(),
   createdAt: z.number(),
   source: z.string().optional(),
   commit: z.string().optional(),
   subdir: z.string().optional(),
+  dashboard: z
+    .object({
+      url: z.string().url(),
+      createdAt: z.number(),
+      username: z.string(),
+      password: z.string(),
+    })
+    .optional(),
 });
 export type Credentials = z.infer<typeof stored>;
-export type Endpoint = { url: string; token?: string };
+export type Endpoint = {
+  url: string;
+  token?: string;
+  auth?: string;
+  dashboardUrl?: string;
+  hasDashboard?: boolean;
+};
 const directory = () => process.env.MCP_BOX_HOME || join(homedir(), ".mcp-box");
 function filename(id: string) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw Error("Unexpected Box ID");
@@ -73,7 +99,7 @@ export async function anonymousStatus(url: string, gate = false) {
             params: {
               protocolVersion: "2025-11-25",
               capabilities: {},
-              clientInfo: { name: "mcp-box-probe", version: "1" },
+              clientInfo: { name: "mcp-box-probe", version },
             },
           }),
           signal: AbortSignal.timeout(90000),
@@ -82,13 +108,119 @@ export async function anonymousStatus(url: string, gate = false) {
   await r.body?.cancel();
   return {
     status: r.status,
+    challenge: r.headers.get("www-authenticate") ?? "",
+    metadata: extractWWWAuthenticateParams(r).resourceMetadataUrl,
     oauth:
       r.status === 401 &&
       /^Bearer\b/i.test(r.headers.get("www-authenticate") ?? ""),
   };
 }
+// The CLI can verify discovery without logging in. Never dereference arbitrary
+// URLs supplied by a deployed server (including redirects or issuer URLs).
+export async function verifyDashboardOAuth(
+  url: string,
+  probe: Awaited<ReturnType<typeof anonymousStatus>>,
+) {
+  const { origin, pathname } = new URL(url);
+  const root = origin + "/.well-known/oauth-protected-resource";
+  const candidates = [...new Set([root + pathname.replace(/\/$/, ""), root])];
+  const advertised = probe.metadata?.href;
+  if (
+    (advertised && !candidates.includes(advertised)) ||
+    (!advertised && /resource_metadata\s*=/i.test(probe.challenge))
+  )
+    throw Error(
+      "OAuth resource_metadata must use a standard protected-resource URL on the Box. Configure the server's external origin using MCP_BOX_ORIGIN.",
+    );
+
+  for (const target of advertised ? [advertised] : candidates) {
+    const response = await fetch(target, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+      headers: { Accept: "application/json" },
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      if (response.status === 404) continue;
+      break;
+    }
+    const result = OAuthProtectedResourceMetadataSchema.safeParse(
+      await response.json().catch(() => null),
+    );
+    if (!result.success) break;
+    const { resource, authorization_servers: issuers } = result.data;
+    if (
+      !URL.canParse(resource) ||
+      new URL(resource).username ||
+      new URL(resource).password ||
+      new URL(resource).hash ||
+      !checkResourceAllowed({
+        requestedResource: url,
+        configuredResource: resource,
+      })
+    )
+      throw Error(
+        "OAuth resource does not match the public MCP URL. Set the server's external origin to MCP_BOX_ORIGIN.",
+      );
+    if (!issuers?.length) break;
+    for (const raw of new Set(issuers)) {
+      if (!URL.canParse(raw)) throw Error("Invalid OAuth issuer");
+      const issuer = new URL(raw);
+      if (
+        issuer.protocol !== "https:" ||
+        issuer.username ||
+        issuer.password ||
+        issuer.search ||
+        issuer.hash
+      )
+        throw Error(
+          "Expected an HTTPS OAuth issuer without credentials, query or fragment.",
+        );
+      if (issuer.origin === origin) await verifyLocalIssuer(raw, origin);
+    }
+    return;
+  }
+  throw Error(
+    "The dashboard cannot complete OAuth discovery. For static tokens, deploy without --dashboard. For OAuth, check the protected resource metadata.",
+  );
+}
+
+// Verify the public discovery path as a real client would. The gateway only
+// exposes issuer metadata that it validated at startup.
+async function verifyLocalIssuer(issuer: string, origin: string) {
+  for (const { url } of buildDiscoveryUrls(issuer)) {
+    if (url.origin !== origin) throw Error("Unexpected OAuth discovery origin");
+    const response = await fetch(url.href, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+      headers: { Accept: "application/json" },
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      if (response.status === 404) continue;
+      break;
+    }
+    const meta = await response.json().catch(() => null);
+    if (
+      meta?.issuer !== issuer ||
+      !meta?.authorization_endpoint ||
+      !meta?.token_endpoint
+    )
+      throw Error(
+        "The OAuth issuer or endpoints do not match the advertised authorization server.",
+      );
+    return;
+  }
+  throw Error(
+    "Cannot discover the OAuth issuer on the Box. Use --server-auth with standard OAuth or OpenID metadata, or deploy without --dashboard.",
+  );
+}
+
+const MAX_TOOL_PAGES = 1000;
 export async function discover(endpoint: Endpoint) {
-  const client = new Client({ name: "mcp-box", version: "0.1.0" });
+  const client = new Client({ name: "mcp-box", version });
   const transport = new StreamableHTTPClientTransport(new URL(endpoint.url), {
     requestInit: { headers: headers(endpoint), redirect: "error" },
   });
@@ -97,7 +229,7 @@ export async function discover(endpoint: Endpoint) {
   try {
     await client.connect(transport, { timeout: 120000, signal });
     const seen = new Set<string>();
-    const tools = [];
+    const tools = new Map<string, Tool>();
     let cursor: string | undefined;
     if (client.getServerCapabilities()?.tools) {
       do {
@@ -105,18 +237,31 @@ export async function discover(endpoint: Endpoint) {
           signal,
           timeout: 90000,
         });
-        tools.push(...result.tools);
+        for (const tool of result.tools) tools.set(tool.name, tool);
         cursor = result.nextCursor;
-        if (cursor && (seen.has(cursor) || seen.size >= 100))
+        if (
+          cursor !== undefined &&
+          (!cursor || seen.has(cursor) || seen.size >= MAX_TOOL_PAGES - 1)
+        )
           throw Error("Invalid tool pagination");
         if (cursor) seen.add(cursor);
       } while (cursor);
     }
     return {
       server: client.getServerVersion(),
-      tools,
+      tools: [...tools.values()],
       elapsedMs: Date.now() - started,
     };
+  } catch (error) {
+    if (
+      endpoint.token &&
+      error instanceof StreamableHTTPError &&
+      error.code === 401
+    )
+      throw Error(
+        "MCP returned 401. Check the Box URL token. If this native HTTP server enforces its own authentication, deploy with --server-auth.",
+      );
+    throw error;
   } finally {
     await client.close().catch(() => {});
   }

@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible CLI, deployment or dashboard problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove keys, authentication headers, private URLs, account IDs and credentials.
+        Report vulnerabilities through the [Upstash disclosure policy](https://upstash.com/trust/vulnerability-disclosure).
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Include mcp-box --version, Node version, OS, runtime and MCP server version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce this?
+      description: Include a minimal command, source type and any flags. Use placeholders for sensitive values.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened and what did you expect?
+      description: Include sanitized errors and whether this followed a sleep or restart.
+    validations:
+      required: true

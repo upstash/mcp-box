@@ -1,10 +1,13 @@
 #!/usr/bin/env node
+import { version } from "./version.js";
 import { Command, CommanderError, Option } from "commander";
 import { Box } from "@upstash/box";
-import { setTimeout as delay } from "node:timers/promises";
+import { followLogs } from "./logs.js";
 import { connectClaude, discover, forget } from "./access.js";
+import { clean } from "./diagnostics.js";
 import {
   check,
+  dashboardAccess,
   deploy,
   info,
   list,
@@ -20,17 +23,7 @@ const args = process.argv.slice(2);
 const sep = args.indexOf("--");
 const passthrough = sep < 0 ? [] : args.splice(sep).slice(1);
 const json = args.includes("--json");
-const silentSecrets = new Set(
-  [process.env.UPSTASH_BOX_API_KEY, process.env.MCP_BOX_TOKEN].filter(
-    (s): s is string => !!s,
-  ),
-);
-function clean(value: string) {
-  for (const s of silentSecrets) value = value.replaceAll(s, "[redacted]");
-  return value
-    .replace(/(Bearer\s+)[^\s"']+/gi, "$1[redacted]")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
-}
+let interrupted: number | undefined;
 const report = (s: string) => {
   if (!json) console.error(clean(s));
 };
@@ -53,7 +46,7 @@ function output(data: unknown, text?: string) {
 }
 const cli = new Command("mcp-box")
   .description("Run MCP servers in your own Upstash Box.")
-  .version("0.1.0")
+  .version(version)
   .option("--json", "write machine-readable output")
   .showHelpAfterError(false)
   .configureOutput({
@@ -66,7 +59,7 @@ const cli = new Command("mcp-box")
 cli
   .command("deploy [source]")
   .description(
-    "Deploy a GitHub repository, directory, stdio config or -- <command> [args...]",
+    "Deploy the current directory (default), a GitHub repository, another directory, a stdio config or -- <command> [args...]",
   )
   .option("--name <name>", "deployment name")
   .option("--ref <commit>", "branch, tag or commit for GitHub")
@@ -100,36 +93,93 @@ cli
   )
   .option("--port <number>", "Box port (default 3000)")
   .option("--path <path>", "native HTTP endpoint (default /mcp)")
-  .option("--browser", "provision Chromium")
+  .option(
+    "--browser",
+    "provision a browser-enabled Box without changing server arguments",
+  )
   .option("--keep-alive", "use an always-on Box with hourly billing")
+  .option(
+    "--dashboard",
+    "enable a password-protected tool dashboard in this Box",
+  )
+  .option(
+    "--rate-limit <calls>",
+    "initial dashboard limit in tool calls per minute",
+  )
+  .option("--dashboard-redis", "store dashboard rate counters in Upstash Redis")
+  .option(
+    "--server-auth",
+    "use native HTTP server authentication instead of a Box token and require a Bearer challenge",
+  )
+  .option(
+    "--allow-route <path>",
+    "expose one exact login path with --server-auth --dashboard (repeatable)",
+    (path: string, routes: string[] = []) => [...routes, path],
+  )
   .option("--public", "disable Box URL authentication")
   .option("--dry-run", "resolve deployment without creating a Box")
   .addHelpText(
     "after",
     `
 Examples:
-  mcp-box deploy https://github.com/microsoft/playwright-mcp
+  mcp-box deploy --dry-run
+  mcp-box deploy --dashboard
+  mcp-box deploy --dashboard --server-auth --env-file ./runtime.env
+  mcp-box deploy --dashboard --server-auth --allow-route /login --allow-route /consent
+  mcp-box deploy https://github.com/modelcontextprotocol/servers --subdir src/everything
   mcp-box deploy ./my-server --name demo
   mcp-box deploy --config mcp.json --server memory
   mcp-box deploy -- npx -y @modelcontextprotocol/server-memory
   mcp-box deploy -- uvx mcp-server-time`,
   )
   .action(async (source: string | undefined, opts: Options) => {
+    if (sep >= 0 && !passthrough.length)
+      throw Error("Missing executable after --");
+    const input =
+      source === undefined && sep < 0 && opts.config === undefined
+        ? "."
+        : source;
     await withTemp(async (temp) => {
-      const p = await plan(source, passthrough, opts, temp);
+      const p = await plan(input, passthrough, opts, temp);
       if (opts.dryRun) {
         output(p.summary);
         return;
       }
-      for (const value of Object.values(p.env))
-        if (value) silentSecrets.add(value);
+      for (const warning of p.summary.warnings ?? [])
+        report("Warning: " + warning);
+      if (opts.serverAuth)
+        report(
+          "The MCP server must authenticate requests. The Box URL will have no additional bearer token.",
+        );
       if (opts.public)
         report(
           "Box URL authentication is disabled. Anyone with this URL can reach the server.",
         );
-      const result = await deploy(p, temp, report);
-      output(result);
-      report(`Connect with: mcp-box connect ${result.name} --client claude`);
+      const controller = new AbortController();
+      const cancel = (signal: NodeJS.Signals) => {
+        interrupted ??= signal === "SIGINT" ? 130 : 143;
+        controller.abort(Error(`Deployment interrupted by ${signal}.`));
+      };
+      process.on("SIGINT", cancel);
+      process.on("SIGTERM", cancel);
+      try {
+        const result = await deploy(p, temp, report, controller.signal);
+        output(
+          json && p.summary.warnings
+            ? { ...result, warnings: p.summary.warnings }
+            : result,
+        );
+        if (p.summary.dashboard)
+          report(
+            `Dashboard login: mcp-box dashboard ${result.name} --credentials`,
+          );
+        if (result.status === "needs-authentication")
+          report("Sign in through your MCP client and list tools there.");
+        report(`Connect with: mcp-box connect ${result.name} --client claude`);
+      } finally {
+        process.off("SIGINT", cancel);
+        process.off("SIGTERM", cancel);
+      }
     });
   });
 cli
@@ -153,20 +203,37 @@ cli
   .action(async (name: string) => {
     const row = await lookup(name);
     const box = await Box.get(row.id);
-    const { url, auth, source, commit, subdir } = await resolveEndpoint(
-      row,
-      box,
-      false,
-    );
+    const { url, auth, source, commit, subdir, dashboardUrl } =
+      await resolveEndpoint(row, box, false);
     output({
       ...info(row),
+      dashboardUrl,
       url,
       auth,
       source,
       commit,
       subdir,
-      transport: row.labels?.find((l) => l === "http" || l === "stdio"),
+      transport: row.labels?.includes("custom-path")
+        ? "http"
+        : row.labels?.find((l) => l === "http" || l === "stdio"),
     });
+  });
+cli
+  .command("dashboard <name>")
+  .description("Print the protected dashboard URL")
+  .option(
+    "--credentials",
+    "also reveal the locally saved dashboard username and password",
+  )
+  .action(async (name: string, opts: { credentials?: boolean }) => {
+    const row = await lookup(name);
+    const access = await dashboardAccess(
+      row,
+      await Box.get(row.id),
+      !!opts.credentials,
+    );
+    if (opts.credentials) output(access);
+    else output({ url: access.url }, access.url);
   });
 cli
   .command("url <name>")
@@ -183,13 +250,17 @@ cli
   .option("--describe <tool>", "show a tool and its schema")
   .action(async (name: string, opts: { describe?: string }) => {
     const row = await lookup(name);
-    const result = await discover(
-      await resolveEndpoint(row, await Box.get(row.id)),
-    );
+    const endpoint = await resolveEndpoint(row, await Box.get(row.id));
+    if (endpoint.auth === "server")
+      throw Error(
+        "Sign in and list tools in your MCP client. The CLI does not store client credentials.",
+      );
+    const result = await discover(endpoint);
     if (opts.describe) {
       const tool = result.tools.find((t) => t.name === opts.describe);
       if (!tool) throw Error("Unknown tool: " + opts.describe);
-      output(tool, JSON.stringify(tool, null, 2));
+      // Redacting formatted JSON as log text corrupts schema fields such as "token".
+      console.log(JSON.stringify(tool, null, json ? undefined : 2));
     } else output(result.tools, result.tools.map((t) => t.name).join("\n"));
   });
 cli
@@ -258,28 +329,20 @@ cli
   .command("logs <name>")
   .description("Read the server log (may wake the Box)")
   .option("--lines <count>", "last 1–1000 lines", "80")
-  .option("--follow", "poll for new log entries")
+  .option("--follow", "stream new entries (may keep the Box awake)")
   .action(async (name: string, opts: { lines: string; follow?: boolean }) => {
     const count = Number(opts.lines);
     if (!Number.isInteger(count) || count < 1 || count > 1000)
       throw Error("--lines must be 1–1000");
     const row = await lookup(name),
       box = await Box.get(row.id);
-    let previous: string[] = [];
-    do {
-      const log = await tail(box, count);
-      const current = log.trimEnd().split("\n");
-      let n = Math.min(current.length, previous.length);
-      while (
-        n > 0 &&
-        previous.slice(-n).join("\n") !== current.slice(0, n).join("\n")
-      )
-        n--;
-      const lines = current.slice(n).map(clean);
+    const print = (batch: string[]) => {
+      const lines = batch.map((line) => clean(line));
       if (lines.length) output({ lines }, lines.join("\n"));
-      previous = current;
-      if (opts.follow) await delay(2000);
-    } while (opts.follow);
+    };
+    if (opts.follow) return followLogs(box, count, print);
+    const log = await tail(box, count);
+    if (log) print(log.replace(/\n$/, "").split(/\r?\n/));
   });
 
 try {
@@ -297,3 +360,5 @@ try {
     process.exitCode = usage ? 2 : 1;
   }
 }
+// The SDK may still be polling. Exit only after rollback and temp cleanup.
+if (interrupted) process.exit(interrupted);

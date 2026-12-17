@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest an improvement for an MCP deployment workflow.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe your current workflow and where it falls short. Omit private URLs and credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: A sample CLI invocation or expected dashboard interaction is useful.

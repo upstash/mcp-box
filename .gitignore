@@ -3,3 +3,10 @@ dist/
 *.tgz
 .env*
 .DS_Store
+__pycache__/
+.ruff_cache/
+.mcp-box/
+.venv/
+*.py[cod]
+*.log
+coverage/

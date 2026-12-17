@@ -1,15 +1,40 @@
 {
   "name": "@upstash/mcp-box",
   "version": "0.1.0",
-  "description": "Deploy local and GitHub MCP servers to your own Upstash Box.",
+  "description": "Deploy MCP servers from GitHub, local projects or stdio commands to Upstash Box, with an optional tool dashboard.",
+  "license": "MIT",
+  "author": "Upstash",
+  "homepage": "https://github.com/upstash/mcp-box#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/upstash/mcp-box.git"
+  },
+  "bugs": {
+    "url": "https://github.com/upstash/mcp-box/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "upstash",
+    "box",
+    "cli",
+    "deployment"
+  ],
   "type": "module",
   "bin": {
     "mcp-box": "dist/cli.js"
   },
   "files": [
-    "dist",
-    "README.md",
-    "LICENSE"
+    "dist/*.js",
+    "dashboard/gateway.py",
+    "dashboard/discovery.py",
+    "dashboard/oauth_routes.py",
+    "dashboard/index.html",
+    "dashboard/dashboard.css",
+    "dashboard/dashboard.js",
+    "skills/mcp-box/SKILL.md",
+    "LICENSE",
+    "README.md"
   ],
   "engines": {
     "node": ">=22.13.0"
@@ -17,13 +42,16 @@
   "publishConfig": {
     "access": "public"
   },
-  "license": "MIT",
   "scripts": {
     "build": "tsc && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
     "prepack": "npm run build",
+    "lint": "tsc --noEmit && prettier --check src test dashboard scripts .github package.json *.md docs skills",
+    "lint:python": "uvx ruff@0.16.3 check dashboard test && uvx ruff@0.16.3 format --check dashboard test",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:dashboard": "uv run --isolated --with aiohttp==3.14.5 --with 'fakeredis[lua]==2.41.0' python -m unittest discover -s test -p 'test_*.py'",
+    "test:package": "node scripts/check-package.mjs",
     "test:integration": "npm run build && node --test test/integration.mjs",
-    "lint": "tsc --noEmit && prettier --check src test"
+    "check": "npm run lint && npm run lint:python && npm test && npm run test:dashboard && npm run test:package"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
