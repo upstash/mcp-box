@@ -2,6 +2,7 @@ import { version } from "./version.js";
 import type { Box } from "@upstash/box";
 import { readFile } from "node:fs/promises";
 import type { Credentials } from "./access.js";
+import { redisCredentialsGuide } from "./diagnostics.js";
 import type { Plan } from "./plan.js";
 
 type Login = NonNullable<Credentials["dashboard"]>;
@@ -24,7 +25,7 @@ export function redisConfig(plan: Plan) {
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token || !/^https:\/\/[a-z0-9.-]+\.upstash\.io\/?$/i.test(url))
     throw Error(
-      "Set UPSTASH_REDIS_REST_URL (https://…upstash.io) and UPSTASH_REDIS_REST_TOKEN for --dashboard-redis",
+      `For --dashboard-redis, set UPSTASH_REDIS_REST_URL (https://…upstash.io) and UPSTASH_REDIS_REST_TOKEN in your local environment. Get the HTTPS endpoint and write token at ${redisCredentialsGuide}`,
     );
   return { url, token };
 }

@@ -13,7 +13,13 @@ import { managed, resolveEndpoint } from "../dist/boxes.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 function run(...args) {
-  const env = { ...process.env, UPSTASH_BOX_API_KEY: "", MCP_BOX_TOKEN: "" };
+  const env = {
+    ...process.env,
+    UPSTASH_BOX_API_KEY: "",
+    MCP_BOX_TOKEN: "",
+    UPSTASH_REDIS_REST_URL: "",
+    UPSTASH_REDIS_REST_TOKEN: "",
+  };
   return spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8" });
 }
 
@@ -27,6 +33,38 @@ test("non-interactive usage and operational errors are machine-readable", () => 
   assert.match(JSON.parse(noKey.stderr).error, /UPSTASH_BOX_API_KEY/);
   assert.equal(run("--help").status, 0);
 });
+
+test("deploy help and missing credentials link to the relevant setup guide", () => {
+  const box =
+    "https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key";
+  const redis = "https://upstash.com/docs/redis/features/restapi#get-started";
+  const help = run("deploy", "--help");
+  assert.equal(help.status, 0);
+  assert.ok(help.stdout.includes(box) && help.stdout.includes(redis));
+
+  const server = ["--", "node", "example.js"];
+  const plain = run("deploy", "--dashboard", ...server);
+  assert.equal(plain.status, 1);
+  assert.match(plain.stderr, /UPSTASH_BOX_API_KEY/);
+  assert.ok(plain.stderr.includes(box));
+  assert.ok(!plain.stderr.includes(redis));
+
+  const result = run(
+    "--json",
+    "deploy",
+    "--dashboard",
+    "--dashboard-redis",
+    ...server,
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  const { error } = JSON.parse(result.stderr);
+  assert.match(error, /UPSTASH_REDIS_REST_URL/);
+  assert.match(error, /UPSTASH_REDIS_REST_TOKEN/);
+  assert.ok(error.includes(redis));
+  assert.ok(!error.includes(box));
+});
+
 test("deploy defaults to . only when no other input is selected", async () =>
   withTemp(async (cwd) => {
     await writeFile(
