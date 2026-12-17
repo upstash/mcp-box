@@ -1,7 +1,7 @@
 {
   "name": "@upstash/mcp-box",
   "version": "0.1.0",
-  "description": "Deploy MCP servers from GitHub, local projects or stdio commands to Upstash Box, with an optional tool dashboard.",
+  "description": "Deploy MCP servers to Upstash Box from GitHub, local projects or stdio commands. Manage tools and rate limits in an optional dashboard.",
   "license": "MIT",
   "author": "Upstash",
   "homepage": "https://github.com/upstash/mcp-box#readme",
@@ -33,6 +33,7 @@
     "dashboard/dashboard.css",
     "dashboard/dashboard.js",
     "skills/mcp-box/SKILL.md",
+    "docs/troubleshooting.md",
     "LICENSE",
     "README.md"
   ],

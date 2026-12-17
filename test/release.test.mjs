@@ -14,8 +14,8 @@ import { fileURLToPath } from "node:url";
 import { withTemp, archive } from "../dist/source.js";
 import { plan } from "../dist/plan.js";
 import { launchScript } from "../dist/launcher.js";
-import { followLogs } from "../dist/logs.js";
-import { clean } from "../dist/diagnostics.js";
+import { deploymentLogCommand, followLogs } from "../dist/logs.js";
+import { clean, deploymentLog } from "../dist/diagnostics.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const fixture = new URL("./fixtures/box.mjs", import.meta.url).href;
@@ -323,6 +323,85 @@ test("failed discovery captures redacted logs before deleting the Box", async ()
     /p4ss|provider-value|generated-auth|fixture-preview-token/,
   );
 });
+test("failed deployment shows the earlier error once, then the last 20 lines", async () => {
+  for (const json of [true, false]) {
+    const { status, stderr, trace } = await simulate("startup-error", json);
+    assert.equal(status, 1);
+    assert.deepEqual(trace, ["tail", "delete box_123"]);
+    const message = json ? JSON.parse(stderr).error : stderr;
+    assert.match(
+      message,
+      /No such route[\s\S]*Earlier startup output\nAttributeError: missing list_resources/,
+    );
+    assert.match(
+      message,
+      /Server log\nstack frame 51\n[\s\S]*RuntimeError: MCP server exited during startup/,
+    );
+    assert.equal(message.match(/list_resources/g).length, 1);
+    assert.doesNotMatch(
+      message,
+      /stack frame 50|p4ss|provider-value|generated-auth|fixture-preview-token|Starting subprocess/,
+    );
+  }
+});
+
+test("deployment diagnostics keep dependency hints and skip unrelated lines", () => {
+  const report = deploymentLog(
+    "Installing packages\n\x1b[31m× No solution found when resolving dependencies\x1b[0m\n" +
+      "  Because library>=2 is required\n\n  hint: pre-release required\n" +
+      "Traceback (most recent call last):\n" +
+      "frame\n".repeat(35) +
+      "exited",
+    {},
+  );
+  assert.match(
+    report,
+    /Earlier startup output\n× No solution found[\s\S]*hint: pre-release required\nServer log/,
+  );
+  assert.doesNotMatch(report, /Installing|Traceback|\x1b|\[31m/);
+  assert.equal(deploymentLog("  \n", {}), "");
+  assert.equal(
+    deploymentLog("Error: short log\n", {}),
+    "\nServer log\nError: short log",
+  );
+  assert.doesNotMatch(deploymentLog("info\n".repeat(50), {}), /Earlier/);
+  const large = deploymentLog(
+    "Error: " + "a".repeat(30000) + "\n" + "b".repeat(30000),
+    {},
+  );
+  assert.match(large, /Earlier startup output\nError: a+/);
+  assert(large.length < 4300);
+});
+
+test("large deployment logs retain both ends without exposing partial secrets", async () =>
+  withTemp(async (dir) => {
+    const input =
+      "Error: early failure\n" +
+      "Bearer " +
+      "s".repeat(90000) +
+      "\n" +
+      "frame\n".repeat(40) +
+      "exit";
+    await writeFile(join(dir, "server.log"), input);
+    const data = execFileSync(
+      "sh",
+      [
+        "-c",
+        deploymentLogCommand.replace(
+          "/workspace/home/.mcp-box/server.log",
+          "server.log",
+        ),
+      ],
+      { cwd: dir, encoding: "utf8" },
+    );
+    assert(Buffer.byteLength(data) <= 65536);
+    assert(!data.includes("sss"));
+    assert.match(
+      deploymentLog(data, {}),
+      /Error: early failure[\s\S]*Server log[\s\S]*exit$/,
+    );
+  }));
+
 test("failed log reads preserve the original discovery error and cleanup", async () => {
   const { stderr, trace } = await simulate("log-error");
   assert.match(JSON.parse(stderr).error, /No such route/);

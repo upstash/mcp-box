@@ -1,6 +1,16 @@
 import type { Box } from "@upstash/box";
 import { state } from "./plan.js";
 
+// Fetch both ends in one bounded request. Discard partial lines at
+// the cut so a credential spanning the boundary cannot leak in part.
+export const deploymentLogCommand = `log=${state}/server.log
+if [ "$(wc -c < "$log")" -gt 65536 ]; then
+  head -c 32768 "$log" | sed '$d'
+  tail -c 32768 "$log" | sed '1d'
+else
+  tail -c 65536 "$log"
+fi`;
+
 // One tail process keeps its own position, even when consecutive lines match.
 // Redact only after reassembling lines split across WebSocket frames.
 export async function followLogs(

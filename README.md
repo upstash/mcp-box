@@ -1,78 +1,93 @@
 # MCP Box
 
-Deploy an MCP server to your own [Upstash Box](https://upstash.com/docs/box/overall/quickstart) and connect to it over Streamable HTTP. The CLI builds the server, protects its URL with a bearer token and checks tool discovery. A request wakes a sleeping Box.
+Turn a local MCP server, GitHub repository or stdio command into a remote MCP endpoint on [Upstash Box](https://upstash.com/docs/box/overall/quickstart).
 
-Use a local project, GitHub repository, stdio command or Claude-style config. The CLI is noninteractive. The optional dashboard runs in the same Box. You only need a Box account and the credentials your server requires.
+`mcp-box` builds and runs the server in your own Box, protects the URL with a bearer token by default and checks tool discovery. Connect over Streamable HTTP from Claude Code or another MCP client. The next request wakes the Box after it goes to sleep.
+
+[Deployment guide](docs/deployment.md) · [Dashboard](docs/dashboard.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md)
 
 ## Quickstart
 
-Use Node.js 22.13 or later and npm. GitHub sources also require Git.
+You need Node.js 22.13 or later and npm. GitHub deployments also require Git.
 
 ```sh
 npm install -g @upstash/mcp-box
+```
+
+<details>
+<summary>Run from a local checkout</summary>
+
+Run `npm ci` and `npm run build` from the repository root. Use `node dist/cli.js` in place of `mcp-box`, or run `npm link` to make the local CLI available in other directories.
+
+</details>
+
+Preview a memory server without an API key or a running Box.
+
+```sh
 mcp-box deploy --dry-run --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
 ```
 
-The preview works without a key. For a live deployment, set `UPSTASH_BOX_API_KEY` in your environment. Deployments may incur [compute and storage charges](https://upstash.com/pricing/box).
+Set `UPSTASH_BOX_API_KEY` in your environment, then deploy and list the tools. Live deployments can incur [compute and storage charges](https://upstash.com/pricing/box).
 
 ```sh
 mcp-box deploy --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
 mcp-box tools memory
+```
+
+To use the server in Claude Code, run the following command in your project. Start Claude Code there and open `/mcp` to check the connection.
+
+```sh
 mcp-box connect memory --client claude
 ```
 
-Start Claude Code in the same project and open `/mcp`. The registration uses local scope by default. To check a fresh connection after pausing this example, run `mcp-box test memory --sleep`. Pausing interrupts active work.
-
-To try an unpublished checkout, run `npm ci`, `npm run build` and `npm link` in the repository first.
-
 ## Deploy your own server
 
-Run `mcp-box deploy` in your project root. It works exactly like `mcp-box deploy .`. Each example below is a separate deployment.
+| Source                                   | Command                                                                                  |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Current directory                        | `mcp-box deploy`                                                                         |
+| Local project with environment variables | `mcp-box deploy ./my-server --env-file ./runtime.env`                                    |
+| GitHub repository                        | `mcp-box deploy https://github.com/modelcontextprotocol/servers --subdir src/everything` |
+| Stdio command                            | `mcp-box deploy --name time -- uvx mcp-server-time`                                      |
+| Claude-style config entry                | `mcp-box deploy --config ./mcp.json --server memory`                                     |
 
-```sh
-mcp-box deploy
-mcp-box deploy ./my-server --env-file ./runtime.env
-mcp-box deploy https://github.com/modelcontextprotocol/servers --subdir src/everything
-mcp-box deploy --config ./mcp.json --server memory
-mcp-box deploy --name time -- uvx mcp-server-time
-```
+`mcp-box deploy` is equivalent to `mcp-box deploy .`. The CLI runs noninteractively. Use `mcp-box deploy --dry-run --json` to inspect a plan in a script. Put CLI flags before `--` and the server command after it.
 
-Use `--dry-run --json` to preview the source, runtime, build and warnings. Place CLI flags before `--`. Only deploy trusted code. Review [file exclusions, private repositories, build overrides and authentication](docs/deployment.md) before uploading a working tree.
+Only deploy trusted code. Review [file exclusions, private repositories and build overrides](docs/deployment.md) before uploading a working tree. If the server handles its own OAuth login, use [`--server-auth`](docs/deployment.md#server-managed-oauth) and sign in through your MCP client.
 
 ## Manage tools
 
-Add `--dashboard` when deploying. Run `mcp-box dashboard memory` to get the dashboard URL. Use `mcp-box dashboard memory --credentials` in a private terminal for the generated login. The dashboard password and MCP bearer token are separate.
+Add `--dashboard` to run a password-protected dashboard in the same Box. The first command prints the URL. The second reveals the dashboard login, so run it in a private terminal.
+
+```sh
+mcp-box dashboard memory
+mcp-box dashboard memory --credentials
+```
 
 ![MCP Box dashboard showing example traffic, per-tool rate limits and enabled tools for the memory server](https://raw.githubusercontent.com/upstash/mcp-box/main/docs/assets/dashboard.png)
 
-Disable a tool to hide it from discovery and block direct calls. Set server and per-tool limits or inspect calls under **Activity**. The [dashboard](docs/dashboard.md) stores settings and history on disk and starts with the server on wake. Redis counters are optional. Use [`--server-auth --dashboard`](docs/deployment.md#server-managed-oauth) for HTTP servers that host their own OAuth endpoints or use an external provider. Users sign in through their MCP client. For a custom login page on the server, add its exact path with `--allow-route /login`. The dashboard learns the tools that each authenticated client lists.
+- Disable a tool to hide it from discovery and block direct calls.
+- Set a shared rate limit or a separate limit for each tool.
+- Review calls, blocked requests, errors and latency under **Activity**.
+
+The [dashboard](docs/dashboard.md) stores settings and history on disk and starts with the server on wake. Redis counters are optional.
 
 ## Use the agent skill
 
-The [MCP Box skill](skills/mcp-box/SKILL.md) helps an agent plan a deployment, test the endpoint and troubleshoot failures. Install the CLI first. From the project where you want to use the skill, run the [Skills CLI](https://github.com/vercel-labs/skills).
+The [MCP Box skill](skills/mcp-box/SKILL.md) helps an agent preview deployments, test connections and troubleshoot failures. Install the CLI first, then run the [Skills CLI](https://github.com/vercel-labs/skills) in your project.
 
 ```sh
 npx skills add upstash/mcp-box --skill mcp-box --agent claude-code
 ```
 
-For Codex, use `--agent codex`. For a local checkout, replace `upstash/mcp-box` with its absolute path. Try asking “Use the mcp-box skill to inspect this project and preview a deployment with a dashboard. Stop before creating a Box.”
+For Codex, use `--agent codex`. For a local checkout, replace `upstash/mcp-box` with its absolute path. Try asking “Use the mcp-box skill to preview a deployment of this project with a dashboard. Stop before creating a Box.”
 
-## Debug with the Upstash MCP server
+## Troubleshooting
 
-For deeper Box diagnostics, optionally connect Claude Code to the [Upstash MCP server](https://github.com/upstash/upstash-mcp-server). This is a separate management connection. The `features=box` filter shows Box tools. Choose the account and permissions carefully when [signing in](https://upstash.com/docs/agent-resources/mcp).
-
-```sh
-claude mcp add --scope user --transport http upstash 'https://mcp.upstash.com/mcp?features=box'
-mcp-box inspect memory --json
-```
-
-Use the returned `id` in a prompt like “Check the status, memory usage and init command for Box <id>. Explain why it may be failing on wake. Keep the investigation read-only and omit secrets.”
-
-See [operations](docs/operations.md) for logs, safe startup changes, sleep tests and automation.
+Start with the [troubleshooting guide](docs/troubleshooting.md) for startup errors, dependency versions, custom commands and browser compatibility. See [operations](docs/operations.md) for logs, sleep tests and [Box diagnostics with the Upstash MCP server](docs/operations.md#diagnose-a-box-with-the-upstash-mcp-server).
 
 ## Clean up
 
-Remove the example from Claude Code in the same project, then permanently delete its Box, files and URLs.
+If you connected the example to Claude Code, remove it from the same project. The second command permanently deletes the Box, its files and its URLs.
 
 ```sh
 claude mcp remove memory --scope local

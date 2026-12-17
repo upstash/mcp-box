@@ -7,7 +7,8 @@ import {
   checkDashboard,
   redisConfig,
 } from "./dashboard.js";
-import { clean } from "./diagnostics.js";
+import { clean, deploymentLog } from "./diagnostics.js";
+import { deploymentLogCommand } from "./logs.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { archive } from "./source.js";
@@ -407,24 +408,12 @@ export async function deploy(
       token,
     );
     if (allocated && started && !signal?.aborted) {
-      // Never wait indefinitely for a dying server or process an unlimited
-      // unterminated line. Drop the first (possibly partial) line if capped.
-      const recent = await bounded(
-        exec(
-          allocated,
-          `tail -n 20 ${state}/server.log | tail -c 16384`,
-          "Reading deployment log",
-        ),
+      message += await bounded(
+        exec(allocated, deploymentLogCommand, "Reading deployment log"),
         3000,
-      ).catch(() => "");
-      const logs =
-        Buffer.byteLength(recent) >= 16384
-          ? recent.replace(/^[^\n]*\n?/, "")
-          : recent;
-      if (logs.trim())
-        message +=
-          "\nServer log\n" +
-          clean(logs.trimEnd(), plan.env, token).slice(-3000);
+      )
+        .then((raw) => deploymentLog(raw, plan.env, token))
+        .catch(() => "");
     }
     if (!allocated) {
       allocated = await bounded(findAttempt(p.name, attempt), 7000).catch(

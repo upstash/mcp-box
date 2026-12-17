@@ -28,9 +28,22 @@ const box = {
     async command(cmd) {
       if (mode === "during-build" && cmd.endsWith("/build.sh"))
         return interrupt("SIGTERM");
-      if (cmd.startsWith("tail ")) {
+      if (cmd.startsWith("log=")) {
         trace("tail");
         if (mode === "log-error") throw Error("tail failed");
+        if (mode === "startup-error")
+          return {
+            exitCode: 0,
+            stdout: [
+              "Starting subprocess",
+              "AttributeError: missing list_resources",
+              "p4ss provider-value Bearer generated-auth",
+              token,
+              "Traceback (most recent call last):",
+              ...Array.from({ length: 70 }, (_, i) => "stack frame " + i),
+              "RuntimeError: MCP server exited during startup",
+            ].join("\n"),
+          };
         return {
           exitCode: 0,
           stdout:

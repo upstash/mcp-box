@@ -42,7 +42,7 @@ mcp-box deploy ./api --name api --transport http --port 8080 --path /api/mcp \
 
 Use `--runtime` to select an image, `--size` to change capacity, and `--keep-alive` for always-on billing.
 
-Browser support is opt-in. Place `--browser` before `--` to request a browser-enabled Box. The CLI passes server arguments through unchanged. Configure browser startup and connection settings in your server, its arguments or a custom `--start` command.
+Browser support is opt-in. Place `--browser` before `--` to request a browser-enabled Box. The CLI passes server arguments through unchanged. Configure browser startup and connection settings in your server, its arguments or a custom `--start` command. See [troubleshooting](troubleshooting.md) for browser launch options and dependency pins.
 
 ## Access and secrets
 

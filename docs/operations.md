@@ -27,7 +27,7 @@ mcp-box connect memory --client claude --scope user --as remote-memory
 
 New deployments rotate `server.log` at 5 MiB and keep one previous file, `server.log.1`. The CLI reads the current log. With `--follow`, `--lines` controls the initial history and a live session streams subsequent lines. Close it when finished because the session may keep the Box awake.
 
-If startup or MCP discovery fails, the CLI tries to include up to 20 recent server log lines in the error before deleting the failed Box. Check diagnostics for private information before sharing them. Redaction is best effort.
+If startup or MCP discovery fails, the CLI tries to collect a likely earlier error and up to 20 recent log lines before deleting the failed Box. See [troubleshooting](troubleshooting.md) for dependency, listener and browser errors. Check diagnostics for private information before sharing them. Redaction is best effort.
 
 Ctrl-C and SIGTERM during deployment trigger cleanup. If creation fails before the SDK returns a Box, the CLI looks for a unique match on both the name and a random attempt label. If cleanup cannot be confirmed, check the Box console using the reported identifier. A forced kill, network outage or late provisioning can leave a Box behind, especially important for `--keep-alive` deployments.
 
@@ -42,7 +42,14 @@ All operations are non-interactive. Use `--json` for one JSON result on stdout o
 
 ## Diagnose a Box with the Upstash MCP server
 
-Start with `mcp-box inspect memory --json`, `mcp-box logs memory --lines 50` and `mcp-box test memory`. For Box metrics or startup configuration, use the optional [Upstash MCP server](https://github.com/upstash/upstash-mcp-server) from your agent. See [connection instructions](../README.md#debug-with-the-upstash-mcp-server).
+Start with `mcp-box inspect memory --json`, `mcp-box logs memory --lines 50` and `mcp-box test memory`. For Box metrics or startup configuration, use the optional [Upstash MCP server](https://github.com/upstash/upstash-mcp-server) from your agent. This is a separate management connection. The `features=box` filter shows Box tools. Choose the account and permissions carefully when [signing in](https://upstash.com/docs/agent-resources/mcp).
+
+```sh
+claude mcp add --scope user --transport http upstash 'https://mcp.upstash.com/mcp?features=box'
+mcp-box inspect memory --json
+```
+
+Use the returned `id` in a prompt like “Check the status, memory usage and init command for Box <id>. Explain why it may be failing on wake. Keep the investigation read-only and omit secrets.”
 
 1. Match the returned `id` with the Box in the connected Upstash account. A display name alone can be ambiguous.
 2. Ask for status, resource usage and the configured init command. A healthy setup uses `exec sh /workspace/home/.mcp-box/start.sh`. Check recent Box logs if needed and summarize the failure without sharing secrets.

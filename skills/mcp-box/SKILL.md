@@ -63,7 +63,7 @@ The dashboard’s **Latest list** includes disabled tools and updates only after
 
 ## Diagnose failures
 
-For a failed build, check the workspace, runtime and build command. For a failed MCP check, review the log excerpt in the error privately. The CLI attempts to delete failed deployments. Check `list` before retrying. If cleanup is uncertain, match the reported Box ID or attempt label before taking action. For an existing Box, inspect its status and use `mcp-box --json logs demo --lines 50` privately. Logs can wake the Box and contain secrets. Check the listener and startup command before retrying a failed wake. Avoid repeated deployments or restarts without new evidence.
+For a failed build, check the workspace, runtime and build command. For a failed MCP check, read `Earlier startup output` if present, then `Server log`. Look for a dependency or startup error before the supervisor traceback. Check the [troubleshooting guide](https://github.com/upstash/mcp-box/blob/main/docs/troubleshooting.md) for version pins, browser options and custom commands. Keep logs private. The CLI attempts to delete failed deployments. Check `list` before retrying. If cleanup is uncertain, match the reported Box ID or attempt label before taking action. For an existing Box, inspect its status and use `mcp-box --json logs demo --lines 50` privately. Logs can wake the Box and contain secrets. Check the listener and startup command before retrying a failed wake. Avoid repeated deployments or restarts without new evidence.
 
 ## Optional Box diagnostics
 
