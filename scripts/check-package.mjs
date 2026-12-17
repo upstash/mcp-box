@@ -32,6 +32,7 @@ try {
     "LICENSE",
     "README.md",
     "skills/mcp-box/SKILL.md",
+    "docs/assets/dashboard.png",
     "docs/troubleshooting.md",
     "dashboard/discovery.py",
     "dashboard/oauth_routes.py",
