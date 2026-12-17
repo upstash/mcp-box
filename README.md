@@ -27,7 +27,7 @@ Preview a memory server without an API key or a running Box.
 mcp-box deploy --dry-run --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
 ```
 
-Set `UPSTASH_BOX_API_KEY` in your environment, then deploy and list the tools. Live deployments can incur [compute and storage charges](https://upstash.com/pricing/box).
+[Get a Box API key](https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key) and set `UPSTASH_BOX_API_KEY` in your local environment. Then deploy and list the tools. Live deployments can incur [compute and storage charges](https://upstash.com/pricing/box).
 
 ```sh
 mcp-box deploy --name memory --dashboard -- npx -y @modelcontextprotocol/server-memory@2.2.3
@@ -69,7 +69,7 @@ mcp-box dashboard memory --credentials
 - Set a shared rate limit or a separate limit for each tool.
 - Review calls, blocked requests, errors and latency under **Activity**.
 
-The [dashboard](docs/dashboard.md) stores settings and history on disk and starts with the server on wake. Redis counters are optional.
+The [dashboard](docs/dashboard.md) stores settings and history on disk and starts with the server on wake. To use [optional Redis counters](docs/dashboard.md#optional-redis-counters), [get the Redis REST URL and token](https://upstash.com/docs/redis/features/restapi#get-started) and add `--dashboard-redis` when deploying.
 
 ## Use the agent skill
 

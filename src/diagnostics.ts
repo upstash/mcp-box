@@ -1,5 +1,10 @@
 import { stripVTControlCharacters } from "node:util";
 
+export const boxKeyGuide =
+  "https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key";
+export const redisCredentialsGuide =
+  "https://upstash.com/docs/redis/features/restapi#get-started";
+
 // Deployment metadata (including URLs and IDs) must not be rewritten using
 // arbitrary server configuration values. Only apply those to untrusted text.
 export function clean(

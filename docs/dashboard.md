@@ -43,4 +43,13 @@ Settings, counters and activity use SQLite on the Box disk by default. They surv
 
 ### Optional Redis counters
 
-Add `--dashboard-redis` alongside `--dashboard` to use Upstash Redis for the two rate counters. Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` in the local CLI environment. Use an HTTPS Upstash endpoint and a dedicated database with a write token. The gateway runs one atomic Redis script per tool call and another if a refund is needed. Counter keys include the Box ID and minute and expire after 120 seconds. Deployment checks Redis connectivity once. Wake-up skips the check. If Redis is unavailable, the dashboard and discovery stay up while tool calls that require a counter check return HTTP 503. Calls can resume when Redis recovers. Policies and activity stay on disk. The Redis token is stored in a private file in the Box, so only use this option with server code you trust. No database is provisioned automatically.
+To use Upstash Redis for the two rate counters, add `--dashboard-redis` alongside `--dashboard`. Use a dedicated database. If you need one, [create a Redis database](https://upstash.com/docs/redis/overall/getstarted#1-create-an-upstash-redis-database) first.
+
+[Find the Redis REST credentials](https://upstash.com/docs/redis/features/restapi#get-started) and set both variables in your local CLI environment.
+
+- Set `UPSTASH_REDIS_REST_URL` to the HTTPS endpoint.
+- Set `UPSTASH_REDIS_REST_TOKEN` to the database token with write access. The read-only token cannot update counters.
+
+The Redis token is stored in a private file in the Box, so only use this option with server code you trust. The gateway runs one atomic Redis script per tool call and another if a refund is needed. Counter keys include the Box ID and minute and expire after 120 seconds.
+
+Deployment checks Redis connectivity once. Wake-up skips the check. If Redis is unavailable, the dashboard and discovery stay up while tool calls that require a counter check return HTTP 503. Calls can resume when Redis recovers. Policies and activity stay on disk.

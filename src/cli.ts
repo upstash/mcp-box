@@ -4,7 +4,7 @@ import { Command, CommanderError, Option } from "commander";
 import { Box } from "@upstash/box";
 import { followLogs } from "./logs.js";
 import { connectClaude, discover, forget } from "./access.js";
-import { clean } from "./diagnostics.js";
+import { boxKeyGuide, clean, redisCredentialsGuide } from "./diagnostics.js";
 import {
   check,
   dashboardAccess,
@@ -130,7 +130,13 @@ Examples:
   mcp-box deploy ./my-server --name demo
   mcp-box deploy --config mcp.json --server memory
   mcp-box deploy -- npx -y @modelcontextprotocol/server-memory
-  mcp-box deploy -- uvx mcp-server-time`,
+  mcp-box deploy -- uvx mcp-server-time
+
+Credentials (skip for --dry-run)
+  UPSTASH_BOX_API_KEY
+    ${boxKeyGuide}
+  UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN (only for --dashboard-redis)
+    ${redisCredentialsGuide}`,
   )
   .action(async (source: string | undefined, opts: Options) => {
     if (sep >= 0 && !passthrough.length)

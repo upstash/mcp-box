@@ -7,7 +7,7 @@ import {
   checkDashboard,
   redisConfig,
 } from "./dashboard.js";
-import { clean, deploymentLog } from "./diagnostics.js";
+import { boxKeyGuide, clean, deploymentLog } from "./diagnostics.js";
 import { deploymentLogCommand } from "./logs.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
@@ -55,7 +55,9 @@ export function info(r: BoxData) {
 }
 export async function list() {
   if (!process.env.UPSTASH_BOX_API_KEY)
-    throw Error("Set UPSTASH_BOX_API_KEY first.");
+    throw Error(
+      `Set UPSTASH_BOX_API_KEY in your local environment. Get a Box API key at ${boxKeyGuide}`,
+    );
   return (await Box.list({ label: tag })).filter(managed);
 }
 export async function lookup(name: string) {

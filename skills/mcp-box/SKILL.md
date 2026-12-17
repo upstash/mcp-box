@@ -36,7 +36,9 @@ Check the preview's runtime, source, file count, transport, path, port, authenti
 
 ## Deploy and verify
 
-For a requested live deployment, check that the Box key is set without displaying it. Check `mcp-box --json list` for an existing deployment before creating a billable Box. Run the chosen command without `--dry-run`. Keep default Box bearer protection for normal deployments. For an explicitly requested native HTTP server login, use `--server-auth`. This disables the Box bearer token and requires the MCP server to enforce its own authentication. Reserve `--public` for intentional public access.
+For a requested live deployment, check that `UPSTASH_BOX_API_KEY` is set without displaying it. If it is missing, share the [Box API key guide](https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key) and ask the user to set it locally. Never ask for credentials in chat.
+
+Check `mcp-box --json list` for an existing deployment before creating a billable Box. Run the chosen command without `--dry-run`. Keep default Box bearer protection for normal deployments. For an explicitly requested native HTTP server login, use `--server-auth`. This disables the Box bearer token and requires the MCP server to enforce its own authentication. Reserve `--public` for intentional public access.
 
 With `--dashboard --server-auth`, the gateway discovers standard OAuth endpoints on the same origin. External sign-in providers work directly with the MCP client. If the server needs custom login or consent pages, verify the exact paths in the server source and use `--allow-route /login --allow-route /consent` only for pages intended to be public. Avoid guessing paths. Redeploy to change them. For a static Bearer token without OAuth metadata, omit `--dashboard`.
 
@@ -55,7 +57,9 @@ mcp-box --json tools demo
 
 ## Manage dashboard access
 
-For a new server add `--dashboard` before `--`. Use `--rate-limit 60` for an optional shared tool-call limit per minute. Add `--dashboard-redis` only for a requested Redis counter store with dedicated local `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` variables. The default disk-backed store survives sleep. The Box init command starts the dashboard gateway and MCP process together. Either URL can wake the Box. If Redis counters are enabled, an outage can cause tool calls to return 503 even while the dashboard and discovery work.
+For a new server add `--dashboard` before `--`. Use `--rate-limit 60` for an optional shared tool-call limit per minute. Add `--dashboard-redis` only for a requested Redis counter store with dedicated local `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` variables. If either is missing, share the [Redis REST credentials guide](https://upstash.com/docs/redis/features/restapi#get-started) and ask the user to set the HTTPS endpoint and write token locally.
+
+The default disk-backed store survives sleep. The Box init command starts the dashboard gateway and MCP process together. Either URL can wake the Box. If Redis counters are enabled, an outage can cause tool calls to return 503 even while the dashboard and discovery work.
 
 Use `mcp-box dashboard demo` to get the separate password-protected dashboard URL. Tell the user they can reveal the Box-generated login with `mcp-box dashboard demo --credentials` in a private terminal. Never read the login into chat. The browser can enable and disable tools, edit per-tool and server limits, and inspect recent outcomes. A disabled tool disappears from fresh discovery and is blocked even if the client cached its name. The gateway proxies the MCP path and standard protected resource metadata for server login. Keep the upstream port private.
 
