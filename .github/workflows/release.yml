@@ -1,8 +1,8 @@
 name: Publish to npm
 
-# Select a reviewed version tag explicitly. Publishing never runs on PRs.
 on:
-  workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'upstash/mcp-box' && github.ref_type == 'tag'
+    if: github.repository == 'upstash/mcp-box'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -53,7 +53,6 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: npm
     permissions:
       contents: read
       id-token: write
