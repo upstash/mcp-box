@@ -4,10 +4,10 @@ The release workflow targets the public `upstash/mcp-box` repository and the `@u
 
 ## Prepare a release
 
-1. Select a stable version. For the first release, verify `0.1.0` in `package.json` and `package-lock.json`. For subsequent releases, use `npm version patch --no-git-tag-version` or choose the appropriate increment. The CLI and MCP clients read the package version.
+1. Select a stable version. The release tag sets it: the workflow writes the tag's version into `package.json` and `package-lock.json` before building, so the version in the repository does not need to change. The CLI and MCP clients read the package version.
 2. Move the unreleased changes in [the changelog](../CHANGELOG.md) under the version and release date. Review the README links, skill and installed CLI help. Submit the changes through a reviewed pull request to `main`.
 3. On a clean checkout of the reviewed commit, run the checks below. Check npm audit findings and inspect the package file list. Use [the live suite](../CONTRIBUTING.md#optional-live-tests) when testing a deployment or gateway change.
-4. Create and push an annotated tag named `v` followed by the exact package version, such as `v0.1.1`, on the reviewed commit. Pushing the tag publishes the release.
+4. Create and push an annotated tag named `v` followed by the version, such as `v0.1.1`, on the reviewed commit. Pushing the tag publishes the release.
 
 ```sh
 npm ci --ignore-scripts
@@ -25,4 +25,4 @@ The npm package has a [trusted publisher](https://docs.npmjs.com/trusted-publish
 
 ## Publish
 
-Pushing a `v*` tag runs **Publish to npm**. The workflow checks the tag against the package version, tests the archive and records its digest. The publish job verifies that digest and publishes the same archive with provenance. Verify the version and integrity with `npm view "@upstash/mcp-box@$version" version dist.integrity` and add the release notes to GitHub. If publication is interrupted, check the registry before retrying. Published versions cannot be reused.
+Pushing a `v*` tag runs **Publish to npm**. The workflow accepts only stable `vX.Y.Z` tags, sets the package version from the tag, tests the archive and records its digest. The publish job verifies that digest and publishes the same archive with provenance. Verify the version and integrity with `npm view "@upstash/mcp-box@$version" version dist.integrity` and add the release notes to GitHub. If publication is interrupted, check the registry before retrying. Published versions cannot be reused.
