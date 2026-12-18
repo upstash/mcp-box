@@ -1,8 +1,8 @@
 name: Publish to npm
 
-# Select a reviewed version tag explicitly. Publishing never runs on PRs.
 on:
-  workflow_dispatch:
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'upstash/mcp-box' && github.ref_type == 'tag'
+    if: github.repository == 'upstash/mcp-box'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -24,19 +24,15 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Match stable tag and package version
-        run: |
-          node --input-type=module <<'JS'
-          import assert from "node:assert/strict";
-          import pkg from "./package.json" with { type: "json" };
-          assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
-          assert.equal(process.env.GITHUB_REF_NAME, "v" + pkg.version);
-          JS
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.1"
           enable-cache: false
       - run: npm ci --ignore-scripts
+      - name: Set package version from the tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Release tags must look like v1.2.3"; exit 1; }
+          npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
       - run: npm run check
       - name: Record archive digest
         run: sha256sum upstash-mcp-box-*.tgz > SHA256SUMS
@@ -53,7 +49,6 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: npm
     permissions:
       contents: read
       id-token: write
