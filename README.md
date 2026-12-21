@@ -8,11 +8,13 @@ Your server runs in your Upstash account. When the Box sleeps, a request to the 
 
 ## Quickstart
 
-Use Node.js 22.13 or later and npm. Open a terminal in your MCP project and start the wizard.
+The CLI requires Node.js 22.13 or later and npm, even for Python servers. Open a terminal in your MCP project and start the wizard.
 
 ```sh
 npx @upstash/mcp-box@latest
 ```
+
+The same command works for Node.js and [Python projects](docs/deployment.md#python-projects). For Python, keep `requirements.txt` or `pyproject.toml` next to your runnable `server.py` or `main.py`. MCP Box installs the dependencies inside the Box.
 
 1. **Sign in to Upstash.** Choose a personal account or team with write access to Box and Redis. The CLI saves the login locally.
 2. **Review the server.** The wizard detects a local project or stdio config entry. It asks you to choose if it finds several. Review the variable names it will send from your project’s `.env`. The wizard reads this file even if Git ignores it. Use `run --no-env` to skip the file.

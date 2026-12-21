@@ -135,7 +135,9 @@ const cli = new Command("mcp-box")
 cli.commandsGroup("Deployment");
 cli
   .command("run [path]")
-  .description("Start the interactive deployment wizard")
+  .description(
+    "Start the wizard for a Node.js or Python project or a local MCP config",
+  )
   .option("--name <name>", "Skip the name prompt if this name is available")
   .option("--server-auth", "Use the HTTP server’s own OAuth")
   .addOption(
@@ -144,7 +146,7 @@ cli
       "Set up a provider during deployment",
     ).choices(["clerk", "workos"]),
   )
-  .option("--port <number>", "Override the HTTP port (default 3000)")
+  .option("--port <number>", "Override the detected HTTP port (fallback 3000)")
   .option("--path <path>", "Override the HTTP endpoint (default /mcp)")
   .option(
     "--redis-db <id>",
@@ -296,7 +298,10 @@ registrationFlags(
         "large",
       ]),
     )
-    .option("--port <number>", "Box port (default 3000)")
+    .option(
+      "--port <number>",
+      "override the detected HTTP port (fallback 3000)",
+    )
     .option("--path <path>", "native HTTP endpoint (default /mcp)")
     .option(
       "--browser",
@@ -363,6 +368,8 @@ registrationFlags(
     `
 Examples
   mcp-box deploy --dry-run
+  mcp-box deploy ./python-server --dry-run
+  mcp-box deploy ./python-server --dry-run --start "python main.py"
   mcp-box deploy --redis-db <id> --rate-limit 60
   mcp-box deploy --redis-db <id> --oauth clerk --issuer https://your-instance.clerk.accounts.dev --register
   mcp-box deploy --redis-db <id> --oauth workos --issuer https://your-domain.authkit.app --register

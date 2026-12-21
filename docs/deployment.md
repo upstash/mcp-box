@@ -4,7 +4,7 @@
 
 Run `mcp-box` in a terminal, or `mcp-box run [path]` to start at a specific directory or local JSON config. The wizard checks project manifests and stdio entries in `.mcp.json`, `mcp.json` and `claude_desktop_config.json`. It uses a single match automatically, asks you to choose among multiple matches and requests a path if the current directory has none. Use `mcp-box run --dry-run` to preview without a login. The review shows the names of the [runtime settings](#runtime-settings) it will send. The wizard asks before creating resources.
 
-The wizard checks local stdio configs, a single package in `server.json` and common Node entry points for transport hints. A custom `--start` command can specify its transport with `--transport`. When the mode is unclear, choose how you connect locally. Pick the command option for stdio or the URL option for HTTP. Override detection with `run --transport stdio` or `run --transport http`. The wizard lists missing required variables before deployment. For normal private and server-managed deployments, it opens the [environment editor](dashboard.md#settings) and leaves the MCP offline until you supply the values. Public deployments and explicit provider provisioning still require a working server at deployment time. It never prompts for those credentials or fills them from your shell.
+The wizard checks local stdio configs, a single package in `server.json` and common Node and Python entry points for transport hints. A custom `--start` command can specify its transport with `--transport`. When the mode is unclear, choose how you connect locally. Pick the command option for stdio or the URL option for HTTP. Override detection with `run --transport stdio` or `run --transport http`. The wizard lists missing required variables before deployment. For normal private and server-managed deployments, it opens the [environment editor](dashboard.md#settings) and leaves the MCP offline until you supply the values. Public deployments and explicit provider provisioning still require a working server at deployment time. It never prompts for those credentials or fills them from your shell.
 
 Use `mcp-box run --name staging --no-open` to supply a deployment name and leave the dashboard closed. Upstash sign-in can still open a browser. Before the review, the wizard checks names in the signed-in account. If the default or supplied name is taken, press Enter to accept a suggestion such as `staging-2` or type another name. Submitting the name after the review confirms deployment. A preselected name or guided provider setup uses a separate confirmation. Existing deployments stay intact. Offline previews skip the lookup. Noninteractive `deploy` still fails on a conflict and suggests a free name.
 
@@ -12,7 +12,7 @@ The wizard uses a private Box token by default. Open **Settings → Features** a
 
 The wizard checks conventional Node entry points in the project root and `src` for required MCP authentication together with OAuth discovery. When detected, it selects HTTP and **Server OAuth** and skips Clerk and WorkOS. Review this choice before confirming. The CLI never runs your source locally to detect authentication. Deployment still checks the running server for a Bearer challenge and OAuth metadata. A dependency or API key alone cannot establish that the server signs in MCP clients.
 
-The wizard uses port 3000 and `/mcp` for HTTP without prompting. For a custom listener, use `mcp-box run --port 8080 --path /rpc`. Both flags also work with `deploy`.
+HTTP defaults to port 3000 and `/mcp` unless MCP Box detects a [Python listener](#python-projects). For a custom listener, use `mcp-box run --port 8080 --path /rpc`. Both flags also work with `deploy`.
 
 If the wizard misses a server’s built-in OAuth, use `run --server-auth`. This selects HTTP and skips provider setup. Use `--start` to override the startup command.
 
@@ -80,13 +80,13 @@ For Node projects, the CLI selects npm, pnpm or Bun from the package’s `packag
 
 Automatic builds reuse the Box’s installed package manager. If the project pins an exact version such as `bun@1.3.11` and the installed version differs, the CLI installs that version privately for the deployment. Bun and pnpm use `--frozen-lockfile` when their lockfile is present. The CLI runs the package’s build script if available and prefers the package binary over the start script.
 
-Python projects with a `[project.scripts]` entry use uv. Use `--build` and `--start` for custom repositories. These are shell commands executed inside your Box. A custom build replaces both installation and build, including package manager setup.
+For Python, see [Python projects](#python-projects). Use `--build` and `--start` for custom repositories. These are shell commands executed inside your Box. A custom build replaces both installation and build, including package manager setup.
 
 Run `mcp-box deploy ./my-server --dry-run --json` to review the plan. For automatic Node builds, check `packageManager` and any exact `packageManagerVersion` pin. Check `warnings` for skipped `.npmrc` files, local Git submodules, Yarn projects that need a custom build, and conflicting HTTP listener settings. Git submodule contents are excluded. Include required code as regular files or fetch it explicitly in a trusted build. The CLI excludes `.npmrc` because it can contain registry tokens.
 
 The CLI ignores `PATH` in config entries and env files with a warning. Use the Box search path or set a custom path in `--start`.
 
-The default transport is stdio. An HTTP transport argument, `--path` or `--server-auth` selects native HTTP in auto mode. Explicit `--transport stdio` or `--transport http` takes precedence. For native HTTP the CLI sets `HOST=127.0.0.1` and `PORT` to the selected port (default 3000), overriding conflicting config and env-file values. Use `--port` to change the port. The CLI sets `MCP_BOX_ORIGIN` to the public origin. If the server reads another variable, use a line such as `PUBLIC_URL=${MCP_BOX_ORIGIN}` in the file passed to `--env-file`. The supervisor replaces this exact value with the active origin when starting the server. It leaves other variables, partial matches and shell expressions literal.
+The default transport is stdio. An HTTP transport argument, a recognized Python HTTP listener, `--path` or `--server-auth` selects native HTTP in auto mode. Explicit `--transport stdio` or `--transport http` takes precedence. For native HTTP the CLI sets `HOST=127.0.0.1` and `PORT` to the selected port, overriding conflicting config and env-file values. Use `--port` to change the port. The CLI sets `MCP_BOX_ORIGIN` to the public origin. If the server reads another variable, use a line such as `PUBLIC_URL=${MCP_BOX_ORIGIN}` in the file passed to `--env-file`. The supervisor replaces this exact value with the active origin when starting the server. It leaves other variables, partial matches and shell expressions literal.
 
 ```sh
 mcp-box deploy ./api --name api --transport http --port 8080 --path /api/mcp \
@@ -96,6 +96,27 @@ mcp-box deploy ./api --name api --transport http --port 8080 --path /api/mcp \
 Use `--runtime` to select an image, `--size` to change capacity, and `--keep-alive` for always-on billing.
 
 Browser support is opt-in. Place `--browser` before `--` to request a browser-enabled Box. The CLI passes server arguments through unchanged. Configure browser startup and connection settings in your server, its arguments or a custom `--start` command. See [troubleshooting](troubleshooting.md) for browser launch options and dependency pins.
+
+## Python projects
+
+Run `mcp-box run --dry-run` in the project directory. The wizard looks for an MCP dependency or import and previews the runtime, entry file and transport. It reads source text locally without importing your code. The Box installs dependencies with uv. Local `.venv` directories stay on your machine.
+
+| Project files                                                  | What runs in the Box                                                                     |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `pyproject.toml` with an installable `[project.scripts]` entry | `uv sync --no-dev`, then `uv run --no-sync <script>`                                     |
+| `pyproject.toml` and `main.py` or `server.py`                  | `uv sync --no-dev`, then `uv run --no-sync python <file>`                                |
+| `requirements.txt` and `server.py` or `main.py`                | Create `.venv`, install the requirements with `uv pip` and run `.venv/bin/python <file>` |
+
+Include `uv.lock` when your project uses it. A declared project script takes priority. If both Python files are present without a declared script, choose a start command in the wizard or supply `--start`. The file must start the server when run. An import-only module needs a launch command. For a project that also has a Node manifest, use `deploy --runtime python` to select Python.
+
+MCP Box recognizes simple `FastMCP` and `MCPServer` calls such as `app.run()` for stdio and `app.run(transport="streamable-http", port=8080)` for HTTP. It uses a literal port when detected and assumes 8000 for a recognized HTTP call with no port. For dynamic settings, custom commands or other paths, specify the listener explicitly.
+
+```sh
+mcp-box run --dry-run --start "python server.py"
+mcp-box deploy --dry-run --json --transport http --port 9000 --path /rpc
+```
+
+Keep runtime dependencies in the project’s regular dependencies or in `requirements.txt`. For custom dependency managers, supply both `--build` and `--start` to `deploy`.
 
 ## Access and secrets
 

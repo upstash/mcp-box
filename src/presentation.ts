@@ -99,6 +99,7 @@ export function review(
             : "Command",
       ],
       ["Directory", s.subdir !== "." ? s.subdir : undefined],
+      ["Entry point", s.entrypoint],
       [
         "Box",
         [
