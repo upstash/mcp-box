@@ -675,7 +675,8 @@ test("WorkOS cancellation, creation, safe reuse and registration from a separate
     const out = execFileSync(
       process.execPath,
       [cli, "--json", "workos", "list"],
-      { encoding: "utf8" },
+      // The child must read the fixture even when Node inherits the OS environment.
+      { encoding: "utf8", env: { MCP_BOX_HOME: home } },
     );
     assert.deepEqual(JSON.parse(out), [
       { issuer: domain, clientId: claimId, claimable: true },
