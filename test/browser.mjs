@@ -29,7 +29,7 @@ async function fixture(t) {
     if (/Content Security Policy/i.test(msg.text())) errors.push(msg.text());
   });
   t.after(() => assert.deepEqual(errors, []));
-  const { state, api } = dashboardFixture();
+  const { state, api, shell } = dashboardFixture();
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     assert.equal(url.origin, origin);
@@ -59,7 +59,7 @@ async function fixture(t) {
       new URL("../dashboard/" + file, import.meta.url),
     );
     await route.fulfill({
-      body,
+      body: file === "index.html" ? shell(body.toString(), path) : body,
       contentType:
         { html: "text/html", css: "text/css", js: "text/javascript" }[
           file.split(".").pop()
@@ -78,7 +78,7 @@ async function fixture(t) {
         animations: "disabled",
       });
   };
-  return { state, page, shot };
+  return { state, page, shot, api };
 }
 async function fits(page) {
   const width = await page.evaluate(() => [
@@ -616,4 +616,137 @@ test("agent instructions, protected docs, tool links, and data-only exports", as
   await page.reload();
   await page.click("#copy-agent");
   assert.doesNotMatch(await clipboard(page), /--json|saved private/);
+});
+
+async function hold(page, endpoint) {
+  const received = Promise.withResolvers();
+  await page.route("**/api/" + endpoint, (route) => received.resolve(route), {
+    times: 1,
+  });
+  return received;
+}
+
+test("page reload keeps authorized tabs and renders the current skeleton until data arrives", async (t) => {
+  const { page, shot, state, api } = await fixture(t);
+  const tabs = () => page.locator(".views a:visible").allTextContents();
+  const positions = () =>
+    page.evaluate(() =>
+      Array.from(
+        document.querySelectorAll(".views a"),
+        (a) => a.getBoundingClientRect().left,
+      ),
+    );
+  for (const [path, endpoint, ready] of [
+    ["/", "overview", "#table tbody tr"],
+    ["/activity", "overview", "#chart svg"],
+    ["/settings", "settings", ".variable"],
+    ["/team", "team", "#members li"],
+    ["/docs", "docs", "#tools article"],
+  ]) {
+    await page.goto(origin + path);
+    await page.waitForSelector(ready);
+    const before = await positions();
+    const delayed = await hold(page, endpoint);
+    await page.reload();
+    const request = await delayed.promise;
+    await page.waitForSelector("#loading");
+    if (path === "/settings") assert.ok(await page.isVisible("#sections"));
+    assert.ok(await page.isVisible(".sk-list .table-bar i"));
+    assert.deepEqual(await tabs(), [
+      "Tools",
+      "Activity",
+      "Settings",
+      "Team",
+      "Docs",
+    ]);
+    assert.deepEqual(await positions(), before);
+    assert.equal(
+      await page.getAttribute(".views [aria-current]", "href"),
+      path,
+    );
+    assert.equal(await page.isEnabled("#reload"), false);
+    await shot("loading-" + (path.slice(1) || "overview"));
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await fits(page);
+    await shot("loading-mobile-" + (path.slice(1) || "overview"));
+    assert.equal(
+      await page.evaluate(
+        () =>
+          getComputedStyle(document.querySelector(".sk-row i")).animationName,
+      ),
+      "none",
+    );
+    await page.setViewportSize({ width: 320, height: 680 });
+    await fits(page);
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.emulateMedia({
+      colorScheme: "light",
+      reducedMotion: "no-preference",
+    });
+    await request.fulfill({ json: api(endpoint) });
+    await page.waitForSelector(ready);
+    assert.ok(!(await page.isVisible("#loading")));
+    assert.deepEqual(await positions(), before);
+  }
+  state.data.isOwner = false;
+  state.data.features.activity = false;
+  const delayed = await hold(page, "overview");
+  await page.goto(origin);
+  const request = await delayed.promise;
+  assert.deepEqual(await tabs(), ["Tools", "Docs"]);
+  assert.ok(!(await page.isVisible(".sk-stats")));
+  await request.fulfill({ status: 503 });
+  await page.waitForSelector("#problem");
+  assert.deepEqual(await tabs(), ["Tools", "Docs"]);
+  assert.ok(!(await page.isVisible("#loading")));
+  await page.click("#reload");
+  await page.waitForSelector("#table tbody tr");
+  assert.deepEqual(await tabs(), ["Tools", "Docs"]);
+});
+
+test("refresh retains populated panels, selected settings and navigation through failures", async (t) => {
+  const { page, api } = await fixture(t);
+  await page.goto(origin);
+  await page.waitForSelector("#table tbody tr");
+  await page.fill("#filter", "read_graph");
+  const scan = await hold(page, "refresh");
+  await page.click("#reload");
+  const request = await scan.promise;
+  assert.equal(await page.locator("#table tbody tr:visible").count(), 1);
+  assert.ok(!(await page.isVisible("#loading")));
+  await page.click("#settings-tab");
+  await page.waitForSelector(".variable");
+  await request.fulfill({ json: {} });
+  await page.waitForSelector("#reload:enabled");
+  await page.click('[data-view="features"]');
+  const settings = await hold(page, "settings");
+  await page.click("#reload");
+  const second = await settings.promise;
+  assert.ok(await page.isVisible("#features"));
+  assert.ok(!(await page.isVisible("#loading")));
+  await second.fulfill({ json: api("settings") });
+  await page.waitForSelector("#reload:enabled");
+  assert.ok(await page.isVisible("#features"));
+  await page.click("#docs-tab");
+  await page.waitForSelector("#tools article");
+  const docs = await hold(page, "docs");
+  await page.click("#reload");
+  const third = await docs.promise;
+  await third.fulfill({ status: 503 });
+  await page.waitForSelector("#problem");
+  assert.ok(await page.isVisible("#tools article"));
+  await page.click("#tools-tab");
+  assert.equal(await page.inputValue("#filter"), "read_graph");
+  await page.click("#settings-tab");
+  await page.click('[data-view="logs"]');
+  const delayed = await hold(page, "overview");
+  await page.reload();
+  const overview = await delayed.promise;
+  assert.ok(
+    await page.isVisible('#sections [data-view="logs"][aria-pressed="true"]'),
+  );
+  await overview.fulfill({ json: api("overview") });
+  await page.waitForSelector("#logs");
+  assert.ok(!(await page.isVisible("#loading")));
 });

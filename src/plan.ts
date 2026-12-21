@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { z } from "zod";
 import { upstashAuth } from "./login.js";
+import { pythonRecipe } from "./python.js";
 import { providerOptions, type Provider } from "./provider.js";
 import {
   validateRegistration,
@@ -275,9 +276,10 @@ async function recipe(
   warnings: string[],
 ) {
   const file = (name: string) => optionalFile(join(src.dir, name));
-  const raw = await file("package.json");
+  const raw =
+    opts.runtime === "python" ? undefined : await file("package.json");
   let command: string[] | undefined, build: string | undefined;
-  let python = false;
+  let py: Awaited<ReturnType<typeof pythonRecipe>>;
   let automatic: ReturnType<typeof nodeManager> | undefined;
   if (raw) {
     const pkg = pkgSchema.parse(readJson(raw, "package.json"));
@@ -313,21 +315,21 @@ async function recipe(
     else if (pkg.scripts.start)
       command =
         manager === "bun" ? ["bun", "run", "start"] : [manager, "start"];
-  } else if ((await file("pyproject.toml")) !== undefined) {
-    python = true;
-    const py = await file("pyproject.toml");
-    const script = py
-      ?.split(/^\[project\.scripts\]\s*$/m)[1]
-      ?.split(/^\[/m)[0]
-      ?.match(/^\s*["']?([\w.-]+)["']?\s*=/m)?.[1];
-    build = "uv sync --no-dev";
-    if (script) command = ["uv", "run", "--no-sync", script];
+  } else if (!opts.runtime || opts.runtime === "python") {
+    const prefix = src.subdir === "." ? "" : src.subdir + "/";
+    py = await pythonRecipe(src.dir, (name) => files.includes(prefix + name));
+    if (py?.ambiguous && !opts.start)
+      throw Error(
+        'Cannot infer the server command. Found both server.py and main.py. Choose one with --start "python server.py" or --start "python main.py".',
+      );
+    build = py?.build;
+    command = py?.command;
   }
   if (!opts.start && !command)
     throw Error(
       "Cannot infer the server command. Set --start, or select the server package with --subdir.",
     );
-  return { command, build, python, automatic };
+  return { command, build, py, automatic };
 }
 // Mirror the gateway's exact-path rules here so a dry run catches typos.
 function validateLoginRoute(route: string, mcp: string) {
@@ -361,10 +363,6 @@ export async function plan(
     throw Error("--subdir and --start require a local directory");
   if (!!opts.config !== !!opts.server)
     throw Error("Use --config and --server together");
-  const port = Number(opts.port ?? 3000);
-  if (!Number.isInteger(port) || port < 1 || port > 65535)
-    throw Error("Invalid port");
-
   if (opts.rateLimit !== undefined && !/^[1-9][0-9]{0,5}$/.test(opts.rateLimit))
     throw Error("--rate-limit must be 1–999999 tool calls per minute");
   // Keep the server's selected port intact, including servers with a hardcoded port.
@@ -411,8 +409,6 @@ export async function plan(
     auth: "cli",
     features,
     disabled,
-    gatewayPort: port === 39780 ? 39782 : 39780,
-    adminPort: port === 39781 ? 39782 : 39781,
     rateLimit: Number(opts.rateLimit ?? 0),
     redis: true,
     redisSource: opts.createRedis
@@ -441,6 +437,7 @@ export async function plan(
     build = opts.build;
   let name = "",
     python = false;
+  let py: Awaited<ReturnType<typeof pythonRecipe>>;
   let automatic: ReturnType<typeof nodeManager> | undefined;
   if (input) {
     source = await localSource(input, opts.subdir);
@@ -456,7 +453,11 @@ export async function plan(
       source = await selectPackage(source, files);
     const inferred = await recipe(source, opts, files, warnings);
     name = slug(source.name.replace(/-mcp$/, ""));
-    python = inferred.python;
+    py = inferred.py;
+    python =
+      !!py ||
+      (!inferred.command &&
+        /^\s*(?:python3?|uvx?)(?:\s|$)/.test(opts.start ?? ""));
     automatic = inferred.automatic;
     cmd = inferred.command ?? [];
     build ??= inferred.build;
@@ -522,6 +523,7 @@ export async function plan(
       "Ignored PATH from server configuration. The Box provides its own executable search path.",
     );
   }
+  const listener = opts.start ? undefined : py?.listener;
   const transport =
     opts.transport && opts.transport !== "auto"
       ? opts.transport
@@ -531,7 +533,12 @@ export async function plan(
             opts.start ?? cmd.join(" "),
           )
         ? "http"
-        : "stdio";
+        : (listener?.transport ?? "stdio");
+  const port = Number(
+    opts.port ?? (transport === "http" ? listener?.port : undefined) ?? 3000,
+  );
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw Error("Invalid port");
   if (
     !/^\/[\w./~-]*$/.test(path) ||
     path.includes("..") ||
@@ -561,7 +568,13 @@ export async function plan(
     warnings.push(
       `Native HTTP uses HOST=127.0.0.1 and PORT=${port}, overriding conflicting server environment values.`,
     );
-  const launch = opts.start ? ["sh", "-c", opts.start] : cmd;
+  // Keep the project's Python on PATH only inside a custom server command.
+  // The supervisor and stdio proxy have separate, private environments.
+  const start =
+    opts.start && py && opts.build === undefined
+      ? 'export PATH="$PWD/.venv/bin:$PATH"\n' + opts.start
+      : opts.start;
+  const launch = start ? ["sh", "-c", start] : cmd;
   if (opts.register && oauth?.provider === "workos") {
     const key = opts.workosKey ?? process.env.WORKOS_API_KEY;
     if (
@@ -593,7 +606,11 @@ export async function plan(
     browser: !!opts.browser,
     size: opts.size ?? "small",
     keepAlive: !!opts.keepAlive,
-    dashboard,
+    dashboard: {
+      ...dashboard,
+      gatewayPort: port === 39780 ? 39782 : 39780,
+      adminPort: port === 39781 ? 39782 : 39781,
+    },
     transport,
     port,
     path,
@@ -616,6 +633,7 @@ export async function plan(
     bytes,
     envKeys: Object.keys(env),
     build: !!build,
+    ...(!opts.start && py?.entry && { entrypoint: py.entry }),
     ...(automatic && { packageManager: automatic.manager }),
     ...(automatic?.version && { packageManagerVersion: automatic.version }),
     executable: basename(launch[0]),

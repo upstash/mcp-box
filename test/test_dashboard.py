@@ -1105,7 +1105,10 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         for route in ["/team", "/settings", "/activity", "/docs"]:
             page = await self.admin.get(route)
             self.assertEqual(page.status, 200)
-            self.assertIn('id="team-open"', await page.text())
+            html = await page.text()
+            self.assertIn(f'data-route="{route}"', html)
+            self.assertNotIn("data-member", html)
+            self.assertIn('id="team-open"', html)
         issued = await team("invite")
         self.assertEqual(issued.status, 200)
         self.assertEqual(issued.headers["Cache-Control"], "no-store")
@@ -1129,6 +1132,9 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             (await (await self.admin.get("/api/team")).json())["members"][0]["active"]
         )
         self.admin.session.headers["Cookie"] = cookie
+        shell = await self.admin.get("/docs")
+        self.assertIn('data-route="/docs" data-member', await shell.text())
+        self.assertEqual(shell.headers["Cache-Control"], "no-store")
         self.assertFalse(
             (await (await self.admin.get("/api/overview")).json())["isOwner"]
         )
@@ -1232,9 +1238,12 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await save()).status, 409)
         await self.store.change({"tool": "echo", "limit": 0})
         self.assertEqual((await save()).status, 200)
+        self.assertIn("data-no-activity", await (await self.admin.get("/")).text())
         reopened = Store(self.state)
         self.addCleanup(reopened.db.close)
-        self.assertTrue(await reopened.restore())
+        admin = await self.connect(admin_app(reopened, PLAN, self.config))
+        admin.session.headers["Cookie"] = self.admin.session.headers["Cookie"]
+        self.assertIn("data-no-activity", await (await admin.get("/docs")).text())
         self.assertEqual(reopened.features, features)
         self.assertEqual((await self.rpc("echo")).status, 403)
         self.assertEqual(self.store.overview()["events"], [])

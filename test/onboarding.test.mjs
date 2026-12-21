@@ -462,6 +462,41 @@ test("an empty directory asks for a path and multiple matches offer a choice", a
     assert.match(options[1].label, /memory/);
   }));
 
+test("Python projects go directly to review with the inferred file and transport", async (t) =>
+  isolated(t, async ({ project, text, upstashRequests }) => {
+    await unlink(join(project, "package.json"));
+    await unlink(join(project, "server.json"));
+    await writeFile(join(project, ".env"), "APP_KEY=private-example-value");
+    const source = 'from fastmcp import FastMCP\napp = FastMCP("example")\n';
+    await writeFile(join(project, "requirements.txt"), "fastmcp\n");
+    await writeFile(join(project, "server.py"), source + "app.run()\n");
+    await wizard(project, true);
+    const first = ui.note.mock.calls[0].arguments[0];
+    assert.match(first, /Entry point +server\.py/);
+    assert.match(first, /Box +python/);
+    assert.match(first, /Server +stdio → Streamable HTTP/);
+    assert.match(first, /Send from \.env +APP_KEY/);
+    await unlink(join(project, "requirements.txt"));
+    await unlink(join(project, "server.py"));
+    await writeFile(
+      join(project, "pyproject.toml"),
+      '[project]\ndependencies = ["fastmcp"]\n',
+    );
+    await writeFile(join(project, "uv.lock"), "");
+    await writeFile(
+      join(project, "main.py"),
+      source + 'app.run(transport="http", port=8080)\n',
+    );
+    await wizard(project, true);
+    const second = ui.note.mock.calls[1].arguments[0];
+    assert.match(second, /Entry point +main\.py/);
+    assert.match(second, /Server +HTTP · port 8080 · \/mcp/);
+    assert.equal(ui.text.mock.calls.length, 0);
+    assert.equal(ui.select.mock.calls.length, 0);
+    assert.doesNotMatch(text.join("\n"), /private-example-value/);
+    assert.deepEqual(upstashRequests, []);
+  }));
+
 test("ordinary runs have a single name and deployment prompt after review", async (t) =>
   isolated(t, async ({ project, text }) => {
     await wizard(project, true);

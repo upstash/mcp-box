@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="/dashboard.css" />
     <script type="module" src="/dashboard.js"></script>
   </head>
-  <body class="console">
+  <body class="console" data-route="/">
     <svg aria-hidden="true" class="sprite" xmlns="http://www.w3.org/2000/svg">
       <symbol id="copy" viewBox="0 0 24 24">
         <rect x="8" y="8" width="13" height="13" rx="3" />
@@ -94,13 +94,13 @@
           <a href="/" id="tools-tab"
             ><svg class="i"><use href="#tool" /></svg>Tools</a
           >
-          <a href="/activity" id="activity-tab" hidden
+          <a href="/activity" id="activity-tab"
             ><svg class="i"><use href="#pulse" /></svg>Activity</a
           >
-          <a href="/settings" id="settings-tab" hidden
+          <a href="/settings" id="settings-tab"
             ><svg class="i"><use href="#gear" /></svg>Settings</a
           >
-          <a href="/team" id="team-open" hidden
+          <a href="/team" id="team-open"
             ><svg class="i"><use href="#people" /></svg>Team</a
           >
           <a href="/docs" id="docs-tab"
@@ -118,7 +118,7 @@
       </div>
     </header>
     <main class="container workspace">
-      <section id="content" hidden>
+      <section id="content" inert>
         <div class="intro">
           <div>
             <div class="title">
@@ -150,12 +150,22 @@
               <option value="6">Last 6 hours</option>
             </select>
           </label>
-          <button id="reload" title="Refresh data" aria-label="Refresh data">
+          <button
+            id="reload"
+            title="Refresh data"
+            aria-label="Refresh data"
+            disabled
+          >
             <svg class="i"><use href="#refresh" /></svg><span>Refresh</span>
           </button>
         </div>
       </div>
-      <p id="loading" role="status">Loading…</p>
+      <nav aria-label="Settings" id="sections">
+        <button data-view="environment" aria-pressed="true">Environment</button>
+        <button data-view="features">Features</button>
+        <button data-view="access">Authentication</button>
+        <button data-view="logs">Logs &amp; restart</button>
+      </nav>
       <div id="workspace" hidden>
         <aside id="setup" hidden>
           <div>
@@ -263,14 +273,6 @@
           </div>
         </section>
         <div id="settings" hidden>
-          <nav aria-label="Settings" id="sections">
-            <button data-view="environment" aria-pressed="true">
-              Environment
-            </button>
-            <button data-view="features">Features</button>
-            <button data-view="access">Authentication</button>
-            <button data-view="logs">Logs &amp; restart</button>
-          </nav>
           <div class="panel settings-body">
             <form id="environment" autocomplete="off">
               <h2>Environment variables</h2>
@@ -503,6 +505,41 @@
           <p hidden id="docs-empty">No matching tools</p>
         </section>
       </section>
+      <div id="loading" role="status" aria-label="Loading dashboard">
+        <div class="sk-stats metrics panel" aria-hidden="true">
+          <div class="metric">
+            <span>Tool calls</span><strong></strong>
+            <div class="spark"></div>
+          </div>
+          <div class="metric">
+            <span>Blocked</span><strong></strong>
+            <div class="spark"></div>
+          </div>
+          <div class="metric">
+            <span>Errors</span><strong></strong>
+            <div class="spark"></div>
+          </div>
+          <div class="metric">
+            <span>Avg. latency</span><strong></strong>
+            <div class="spark"></div>
+          </div>
+        </div>
+        <div class="sk-chart panel" aria-hidden="true"></div>
+        <div class="sk-cards" aria-hidden="true">
+          <div class="panel"><i></i><i></i><i></i><i></i></div>
+          <div class="panel"><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="sk-list panel" aria-hidden="true">
+          <div class="table-bar"><i></i><i></i></div>
+          <div class="sk-columns"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-row"><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+      </div>
     </main>
     <dialog
       id="limits"

@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { dashboardFixture } from "../test/fixtures/dashboard.mjs";
 
-const { api, state } = dashboardFixture();
+const { api, state, shell } = dashboardFixture();
 const pages = new Set(["/", "/team", "/activity", "/settings", "/docs"]);
 const files = new Set([
   "/dashboard.css",
@@ -70,7 +70,7 @@ const preview = createServer(async (req, res) => {
       "utf8",
     );
     if (file === "/index.html") {
-      content = content
+      content = shell(content, path)
         .replace(
           '<span class="live" id="health"',
           '<span class="count">Local preview · Sample data</span><span class="live" id="health"',

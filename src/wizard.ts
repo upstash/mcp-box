@@ -18,6 +18,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { login, LoginRequired, oauthAccount } from "./login.js";
 import { optionalFile } from "./source.js";
+import { looksLikePythonMcp, pythonRecipe } from "./python.js";
 import {
   configEntry,
   reservedKeys,
@@ -77,7 +78,8 @@ export async function detect(path: string): Promise<Input[]> {
     manifest ||
     [pkg, py].some(
       (raw) => raw && /modelcontextprotocol|\bmcp\b|fastmcp/i.test(raw),
-    )
+    ) ||
+    (!pkg && (await looksLikePythonMcp(dir, py !== undefined)))
   ) {
     choices.push({ dir, label: printable(basename(dir)) + " · local project" });
   }
@@ -239,6 +241,10 @@ async function declaredPackage(dir?: string) {
 // A hint for the interactive review only. Never import or run the project.
 // The gateway must still verify the challenge and discovery metadata at boot.
 async function entryHints(dir: string) {
+  if (!(await lstat(join(dir, "package.json")).catch(() => undefined))) {
+    const py = await pythonRecipe(dir);
+    if (py) return { serverAuth: false, transport: py.listener?.transport };
+  }
   let stdio = false;
   let http = false;
   for (const root of [dir, join(dir, "src")]) {
@@ -428,6 +434,7 @@ export async function wizard(
         !error.message.startsWith("Cannot infer")
       )
         throw error;
+      ui.log.info(error.message);
       opts.start = await ask(
         "What command starts this server?",
         undefined,
