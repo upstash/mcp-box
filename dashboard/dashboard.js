@@ -560,16 +560,8 @@ function renderTable() {
         " tools enabled";
 }
 const hasActivity = (info) => info.features?.activity ?? info.activityEnabled;
-function renderHeader(info) {
-  header = info;
-  // The docs endpoint only returns a catalog after Redis has responded.
-  const ready = info.policyReady ?? true;
-  $("store-panel").hidden = false;
-  $("storage").textContent = ready ? "Redis connected" : "Redis unavailable";
-  $("storage").classList.toggle("offline", !ready);
-  $("content").hidden = false;
-  $("team-open").hidden = $("settings-tab").hidden = !info.isOwner;
-  $("activity-tab").hidden = !hasActivity(info);
+function renderRoute() {
+  document.body.dataset.route = view;
   for (const link of document.querySelectorAll(".views a")) {
     if (link.pathname === view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -581,8 +573,22 @@ function renderHeader(info) {
     "/team": "Team",
     "/docs": "Documentation",
   }[view];
-  document.title = title + " · " + info.name + " · MCP Box";
+  document.title = [title, header?.name, "MCP Box"].filter(Boolean).join(" · ");
   $("current-view").textContent = title;
+  $("loading").setAttribute("aria-label", "Loading " + title.toLowerCase());
+}
+function renderHeader(info) {
+  header = info;
+  // The docs endpoint only returns a catalog after Redis has responded.
+  const ready = info.policyReady ?? true;
+  $("store-panel").hidden = false;
+  $("storage").textContent = ready ? "Redis connected" : "Redis unavailable";
+  $("storage").classList.toggle("offline", !ready);
+  $("content").hidden = false;
+  $("content").inert = false;
+  document.body.toggleAttribute("data-member", !info.isOwner);
+  document.body.toggleAttribute("data-no-activity", !hasActivity(info));
+  renderRoute();
   $("name").textContent = info.name;
   const state = info.status || "running";
   $("health").textContent = statuses[state] || state;
@@ -614,13 +620,31 @@ function renderHeader(info) {
   $("reload").title =
     overview() && !info.serverAuth && state === "running"
       ? "Refresh data and discover tools"
-      : "Refresh " + title.toLowerCase();
+      : "Refresh " + $("current-view").textContent.toLowerCase();
   $("reload").setAttribute("aria-label", $("reload").title);
-  $("hours").parentElement.hidden = !overview() || !hasActivity(info);
+  $("hours").parentElement.hidden = !data || !overview() || !hasActivity(info);
+}
+// Keep populated pages on screen during a refresh. A request finishing on
+// another tab must never clear the current page's loading state.
+function syncLoading() {
+  const docs = view === "/docs";
+  const team = view === "/team" && loadingMembers;
+  const config = settingsOpen && loadingSettings;
+  const busy = docs ? !!docsRequest : pending || team || config;
+  const empty = docs
+    ? $("documentation").hidden
+    : !data ||
+      (team && !$("member-count").textContent) ||
+      (config && !settings);
+  $("reload").disabled = busy;
+  $("reload").setAttribute("aria-busy", String(busy));
+  $("loading").hidden = !busy || !empty;
+  $("content").hidden = !header && !busy;
+  $("workspace").hidden = docs || !data || (busy && empty);
 }
 function render() {
   if (view === "/docs") return;
-  $("workspace").hidden = false;
+  syncLoading();
   renderHeader(data);
   syncView();
   $("range").textContent = "Last " + hoursShown() + " hours";
@@ -682,10 +706,8 @@ async function loadDocs() {
   docsRequest?.abort();
   const request = new AbortController();
   docsRequest = request;
-  $("workspace").hidden = true;
   $("problem").hidden = true;
-  $("loading").hidden = !$("documentation").hidden;
-  $("reload").disabled = true;
+  syncLoading();
   try {
     const response = await fetch("/api/docs", {
       cache: "no-store",
@@ -699,22 +721,20 @@ async function loadDocs() {
     renderDocs(docs, copy);
   } catch {
     if (request.signal.aborted) return;
-    $("documentation").hidden = true;
     $("problem").textContent =
       "Could not load documentation. Check the connection and refresh.";
     $("problem").hidden = false;
   } finally {
     if (docsRequest === request) {
       docsRequest = undefined;
-      $("loading").hidden = true;
-      $("reload").disabled = false;
+      syncLoading();
     }
   }
 }
 async function update(change, confirmation, refresh = false) {
   if (pending) return;
   pending = true;
-  if (view !== "/docs") $("reload").disabled = true;
+  syncLoading();
   $("form-error").textContent = "";
   try {
     let warning;
@@ -726,7 +746,6 @@ async function update(change, confirmation, refresh = false) {
     ) {
       $("updated").textContent = "Discovering tools…";
       warning = await rescan();
-      list = "tools";
     }
     const response = await fetch(change ? "/api/policy" : "/api/overview", {
       method: change ? "POST" : "GET",
@@ -795,10 +814,7 @@ async function update(change, confirmation, refresh = false) {
     target.hidden = false;
   } finally {
     pending = false;
-    if (view !== "/docs") {
-      $("loading").hidden = true;
-      $("reload").disabled = false;
-    }
+    syncLoading();
   }
 }
 function editLimit(item) {
@@ -849,9 +865,8 @@ $("reload").onclick = async () => {
       !window.confirm("Discard unsaved environment changes and reload?")
     )
       return;
-    settings = undefined;
     await update();
-    await openSettings();
+    await openSettings(true);
   } else await update(null, null, true);
 };
 for (const button of $("lists").children) {
@@ -880,9 +895,11 @@ $("copy-agent").onclick = $("client-prompt").onclick = () =>
 function setView(path) {
   if (view === "/team" && path !== view) {
     teamVersion++;
+    loadingMembers = false;
     clearInvite();
     $("invite").reset();
     $("members").replaceChildren();
+    $("member-count").textContent = "";
     members = [];
     $("member-scope").value = "";
     $("member-filter").value = "";
@@ -891,6 +908,8 @@ function setView(path) {
   view = path;
   activity = view === "/activity";
   settingsOpen = view === "/settings";
+  if (settingsOpen) restoreSection();
+  renderRoute();
 }
 function loadView() {
   if (view === "/team") showMembers();
@@ -922,8 +941,7 @@ function navigate(path, replace = false, hash = "") {
   docsRequest?.abort();
   docsRequest = undefined;
   $("documentation").hidden = true;
-  $("loading").hidden = !!data;
-  $("reload").disabled = pending;
+  syncLoading();
   if (!data) {
     // A direct link to Docs only fetched the enabled tool catalog.
     if (header) renderHeader(header);
@@ -1009,6 +1027,7 @@ async function teamRequest(path, body) {
   return response.json();
 }
 let members = [],
+  loadingMembers = false,
   teamVersion = 0;
 function memberList() {
   const term = $("member-filter").value.trim().toLowerCase();
@@ -1092,8 +1111,9 @@ function memberList() {
 $("member-filter").oninput = $("member-scope").onchange = memberList;
 async function showMembers() {
   const version = ++teamVersion;
-  $("member-status").textContent = "Loading members…";
-  $("reload").disabled = true;
+  $("member-status").textContent = "";
+  loadingMembers = true;
+  syncLoading();
   try {
     const result = await teamRequest("team");
     if (version !== teamVersion) return;
@@ -1109,7 +1129,10 @@ async function showMembers() {
       $("member-status").textContent =
         "Could not load members. Refresh to try again.";
   } finally {
-    if (!pending && version === teamVersion) $("reload").disabled = false;
+    if (version === teamVersion) {
+      loadingMembers = false;
+      syncLoading();
+    }
   }
 }
 let invited;
@@ -1221,8 +1244,17 @@ function section(view) {
   }
   $("settings-message").textContent = "";
 }
+function restoreSection() {
+  const selected = Array.from($("sections").children).find(
+    (button) => button.dataset.view === history.state?.section,
+  );
+  if (selected) section(selected.dataset.view);
+}
 for (const button of $("sections").children)
-  button.onclick = () => section(button.dataset.view);
+  button.onclick = () => {
+    history.replaceState({ section: button.dataset.view }, "");
+    section(button.dataset.view);
+  };
 
 function variable(key = "", value = "") {
   const row = node("div", undefined, "variable");
@@ -1329,22 +1361,28 @@ $("provider").onchange = () => {
 function settingsMessage(message) {
   $("settings-message").textContent = message;
 }
-async function openSettings() {
-  if (!data.isOwner || saving || settings || !settingsOpen || loadingSettings)
+async function openSettings(refresh = false) {
+  if (
+    !data.isOwner ||
+    saving ||
+    (settings && !refresh) ||
+    !settingsOpen ||
+    loadingSettings
+  )
     return;
   loadingSettings = true;
-  section("environment");
+  syncLoading();
   $("settings").inert = true;
   try {
-    settingsMessage("Loading settings…");
     settings = await teamRequest("settings");
     showSettings();
-    $("settings").inert = false;
     settingsMessage("");
   } catch (error) {
     settingsMessage(error.message + " Use Refresh to retry.");
   } finally {
     loadingSettings = false;
+    $("settings").inert = !settings;
+    syncLoading();
   }
 }
 $("configure").onclick = () => navigate("/settings");
@@ -1518,5 +1556,7 @@ $("access").onsubmit = (event) => {
   );
 };
 $("restart").onclick = () => applySettings({}, "Server restarted");
+if (settingsOpen) restoreSection();
+renderRoute();
 if (view === "/docs") loadDocs();
 else update();

@@ -430,12 +430,23 @@ def admin_app(store, plan, config, supervisor=None):
     auth = dashboard_auth.DashboardAuth(store.state, config["admin"])
     app = web.Application(middlewares=[admin_headers, auth.guard], client_max_size=4096)
     auth.register(app)
+    shell = (ROOT / "index.html").read_text(encoding="utf-8")
 
     async def asset(request):
-        file = ROOT / {
-            **dict.fromkeys(dashboard_auth.PAGES, "index.html"),
-            "/login": "signin.html",
-        }.get(request.path, request.path[1:])
+        if request.path in dashboard_auth.PAGES:
+            # After wake, use the saved activity preference instead of the
+            # original deployment default. Only fixed routes and flags enter HTML.
+            if not store.ready:
+                await store.restore()
+            flags = f'data-route="{request.path}"'
+            if not request[dashboard_auth.OWNER]:
+                flags += " data-member"
+            if not store.features["activity"]:
+                flags += " data-no-activity"
+            return web.Response(
+                text=shell.replace('data-route="/"', flags, 1), content_type="text/html"
+            )
+        file = ROOT / ("signin.html" if request.path == "/login" else request.path[1:])
         return web.FileResponse(file)
 
     async def overview(request):

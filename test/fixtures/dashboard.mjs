@@ -163,5 +163,13 @@ export function dashboardFixture() {
     return state.data;
   }
 
-  return { api, state };
+  // Mirror the gateway's authenticated page shell before any API requests.
+  function shell(html, path) {
+    const { isOwner, features } = state.data;
+    return html.replace(
+      'data-route="/"',
+      `data-route="${path}"${isOwner ? "" : " data-member"}${features.activity ? "" : " data-no-activity"}`,
+    );
+  }
+  return { api, state, shell };
 }
