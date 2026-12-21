@@ -1,8 +1,9 @@
+import { isDeleted } from "./control.js";
 import { version } from "./version.js";
+import { providerSchema, type Provider } from "./provider.js";
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -17,23 +18,42 @@ import {
   extractWWWAuthenticateParams,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { OAuthProtectedResourceMetadataSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { optionalFile } from "./source.js";
+import { credentialDirectory as directory, optionalFile } from "./source.js";
 
 const stored = z.object({
   origin: z.string(),
+  alternate: z
+    .object({ port: z.number(), origin: z.string(), createdAt: z.number() })
+    .optional(),
   serverAuth: z.boolean().optional(),
+  oauth: providerSchema.optional(),
   path: z.string(),
   token: z.string().optional(),
   createdAt: z.number(),
   source: z.string().optional(),
-  commit: z.string().optional(),
   subdir: z.string().optional(),
+  excludedEnv: z.string().optional(),
+  excludedFiles: z.array(z.string()).optional(),
   dashboard: z
     .object({
       url: z.string().url(),
       createdAt: z.number(),
-      username: z.string(),
-      password: z.string(),
+      auth: z.literal("cli"),
+      name: z.string(),
+      upstashAuth: z.enum(["oauth", "box-api-key"]),
+      redisUrl: z.string().url(),
+      deploymentId: z
+        .string()
+        .regex(/^dep_[0-9a-f]{32}$/)
+        .optional(),
+      sessionId: z
+        .string()
+        .regex(/^[0-9a-f]{32}$/)
+        .optional(),
+      redisId: z
+        .string()
+        .regex(/^[a-zA-Z0-9_-]{1,100}$/)
+        .optional(),
     })
     .optional(),
 });
@@ -42,17 +62,20 @@ export type Endpoint = {
   url: string;
   token?: string;
   auth?: string;
+  oauth?: Provider;
   dashboardUrl?: string;
   hasDashboard?: boolean;
 };
-const directory = () => process.env.MCP_BOX_HOME || join(homedir(), ".mcp-box");
+
 function filename(id: string) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw Error("Unexpected Box ID");
   return join(directory(), id + ".json");
 }
 export async function save(id: string, data: Credentials) {
-  await mkdir(directory(), { mode: 0o700, recursive: true });
-  const out = filename(id);
+  await writeRecord(directory(), filename(id), data);
+}
+export async function writeRecord(dir: string, out: string, data: unknown) {
+  await mkdir(dir, { mode: 0o700, recursive: true });
   const tmp = out + "." + randomUUID();
   await writeFile(tmp, JSON.stringify(data) + "\n", {
     flag: "wx",
@@ -67,6 +90,38 @@ export async function save(id: string, data: Credentials) {
 export async function load(id: string) {
   const data = await optionalFile(filename(id));
   return data ? stored.parse(JSON.parse(data)) : undefined;
+}
+// The wizard can use a browser login even if the shell has a CI key.
+// Select the original account mode before any Box lookup.
+export async function dashboardByName(name: string) {
+  const files = await readdir(directory()).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return [];
+    throw e;
+  });
+  const matches = [];
+  for (const file of files) {
+    if (!/^[a-zA-Z0-9_-]+\.json$/.test(file)) continue;
+    const id = file.slice(0, -5);
+    const login = (await load(id).catch(() => undefined))?.dashboard;
+    if (!login || login.name !== name) continue;
+    matches.push({ id, login });
+  }
+  if (matches.length < 2) return matches[0];
+  // Keep local recovery data. A missing list entry or an auth error is
+  // insufficient evidence to discard a candidate and target another account.
+  const live = [];
+  for (const match of matches) {
+    if (!(await isDeleted(match.id, match.login.upstashAuth))) live.push(match);
+  }
+  if (live.length === 0)
+    throw Error(
+      "All saved Boxes for this deployment were deleted. Use mcp-box restore.",
+    );
+  if (live.length > 1)
+    throw Error(
+      "Multiple local deployments have that name. Check MCP_BOX_HOME.",
+    );
+  return live[0];
 }
 export async function forget(id: string) {
   await rm(filename(id), { force: true });
@@ -120,6 +175,7 @@ export async function anonymousStatus(url: string, gate = false) {
 export async function verifyDashboardOAuth(
   url: string,
   probe: Awaited<ReturnType<typeof anonymousStatus>>,
+  expected?: Provider,
 ) {
   const { origin, pathname } = new URL(url);
   const root = origin + "/.well-known/oauth-protected-resource";
@@ -130,7 +186,7 @@ export async function verifyDashboardOAuth(
     (!advertised && /resource_metadata\s*=/i.test(probe.challenge))
   )
     throw Error(
-      "OAuth resource_metadata must use a standard protected-resource URL on the Box. Configure the server's external origin using MCP_BOX_ORIGIN.",
+      "OAuth resource_metadata must use a standard protected-resource URL on the Box. In --env-file set the server's public origin variable to the literal ${MCP_BOX_ORIGIN}.",
     );
 
   for (const target of advertised ? [advertised] : candidates) {
@@ -151,6 +207,15 @@ export async function verifyDashboardOAuth(
     if (!result.success) break;
     const { resource, authorization_servers: issuers } = result.data;
     if (
+      expected &&
+      (resource !== url ||
+        issuers?.length !== 1 ||
+        issuers[0] !== expected.issuer)
+    )
+      throw Error(
+        "The gateway advertised an unexpected OAuth issuer or MCP resource.",
+      );
+    if (
       !URL.canParse(resource) ||
       new URL(resource).username ||
       new URL(resource).password ||
@@ -161,7 +226,7 @@ export async function verifyDashboardOAuth(
       })
     )
       throw Error(
-        "OAuth resource does not match the public MCP URL. Set the server's external origin to MCP_BOX_ORIGIN.",
+        "OAuth resource does not match the public MCP URL. In --env-file set the server's public origin variable to the literal ${MCP_BOX_ORIGIN}.",
       );
     if (!issuers?.length) break;
     for (const raw of new Set(issuers)) {
@@ -179,10 +244,10 @@ export async function verifyDashboardOAuth(
         );
       if (issuer.origin === origin) await verifyLocalIssuer(raw, origin);
     }
-    return;
+    return result.data;
   }
   throw Error(
-    "The dashboard cannot complete OAuth discovery. For static tokens, deploy without --dashboard. For OAuth, check the protected resource metadata.",
+    "The dashboard cannot complete OAuth discovery. Static tokens alone are unsupported. Provide standard protected resource metadata.",
   );
 }
 
@@ -214,7 +279,7 @@ async function verifyLocalIssuer(issuer: string, origin: string) {
     return;
   }
   throw Error(
-    "Cannot discover the OAuth issuer on the Box. Use --server-auth with standard OAuth or OpenID metadata, or deploy without --dashboard.",
+    "Cannot discover the OAuth issuer on the Box. Use --server-auth with standard OAuth or OpenID metadata.",
   );
 }
 
@@ -257,10 +322,15 @@ export async function discover(endpoint: Endpoint) {
       endpoint.token &&
       error instanceof StreamableHTTPError &&
       error.code === 401
-    )
+    ) {
+      if (endpoint.auth === "server")
+        throw Error(
+          "The MCP server rejected the sign-in. Check your access and retry.",
+        );
       throw Error(
         "MCP returned 401. Check the Box URL token. If this native HTTP server enforces its own authentication, deploy with --server-auth.",
       );
+    }
     throw error;
   } finally {
     await client.close().catch(() => {});
@@ -277,7 +347,17 @@ export function connectClaude(
     ...(endpoint.token ? { headers: headers(endpoint) } : {}),
   };
   // Keep credentials out of argv and never pass the Upstash account key to Claude.
-  const { UPSTASH_BOX_API_KEY: _, MCP_BOX_TOKEN: __, ...env } = process.env;
+  const env = { ...process.env };
+  for (const key of [
+    "UPSTASH_BOX_API_KEY",
+    "UPSTASH_API_KEY",
+    "MCP_BOX_TOKEN",
+    "WORKOS_API_KEY",
+    "CLERK_SECRET_KEY",
+    "RESEND_API_KEY",
+    "UPSTASH_REDIS_REST_TOKEN",
+  ])
+    delete env[key];
   const r = spawnSync(
     "claude",
     ["mcp", "add-json", "--scope", scope, name, "-"],

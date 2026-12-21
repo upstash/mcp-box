@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sign in · MCP Box</title>
+    <link rel="stylesheet" href="/dashboard.css" />
+    <script defer src="/signin.js"></script>
+  </head>
+  <body>
+    <main class="auth-wrap">
+      <section class="panel auth-card" id="signin">
+        <a class="brand" href="/" aria-label="MCP Box home">
+          <svg viewBox="0 0 32 34" width="24" height="26" aria-hidden="true">
+            <path fill="#00bb83" d="M16 1 31 9 16 17 1 9Z" />
+            <path fill="#067752" d="m1 12 13.5 7.2V33L1 25.5Z" />
+            <path fill="#009a70" d="M31 12 17.5 19.2V33L31 25.5Z" /></svg
+          >MCP Box</a
+        >
+
+        <h1 id="heading">Sign in to the dashboard</h1>
+        <p id="explanation">
+          Open this deployment from the computer you used to deploy it.
+        </p>
+        <div id="instructions">
+          <code id="command">mcp-box dashboard &lt;name&gt;</code>
+          <p>Team member? Ask the owner for a private invitation link.</p>
+        </div>
+        <button class="dark" id="continue" hidden>Accept invitation</button>
+        <p role="status" id="message"></p>
+      </section>
+    </main>
+  </body>
+</html>

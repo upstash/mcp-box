@@ -1,8 +1,7 @@
-"""One supervisor and two HTTP listeners, only for dashboard deployments."""
+"""MCP gateway, dashboard API and independent server supervision."""
 
 import asyncio
 import json
-import os
 import signal
 import sqlite3
 import sys
@@ -21,12 +20,15 @@ from aiohttp import (
 
 ROOT = Path(__file__).resolve().parent
 if __package__:
-    from . import discovery, oauth_routes
+    from . import dashboard_auth, discovery, oauth_routes, redis_state, runtime
 else:
     # The launcher uses python -I, which excludes the script directory.
     sys.path.insert(0, str(ROOT))
+    import dashboard_auth
     import discovery
     import oauth_routes
+    import redis_state
+    import runtime
 
 MAX_MESSAGE = discovery.MAX_MESSAGE
 HOP = {
@@ -45,6 +47,7 @@ HOP = {
 }
 # Count admitted calls only. A rejected tool must not consume another tool's quota.
 ADMIT = """
+if redis.call("HEXISTS", KEYS[2], "server") == 0 then return -1 end
 local all = tonumber(redis.call("HGET", KEYS[1], "*") or 0)
 local calls = tonumber(redis.call("HGET", KEYS[1], ARGV[1]) or 0)
 if tonumber(ARGV[2]) > 0 and all >= tonumber(ARGV[2]) then return 0 end
@@ -70,16 +73,26 @@ return 0
 
 
 class Store:
-    """Small, durable single-writer policy store. Never store RPC payloads."""
+    """Process-local view. Session, profile and event rows never leave RAM."""
 
-    def __init__(self, file, initial_limit):
-        self.db = sqlite3.connect(file)
+    def __init__(self, state, features=None):
+        self.features = {
+            "rateLimits": True,
+            "toolControls": True,
+            "activity": True,
+            **(features or {}),
+        }
+        self.state = state
+        self.ready = False
+        self.catalog_warning = None
+        self.lock = asyncio.Lock()
+        self.db = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
-            PRAGMA journal_mode=WAL;
+            PRAGMA temp_store=MEMORY;
             CREATE TABLE IF NOT EXISTS tools(
-              name TEXT PRIMARY KEY, description TEXT DEFAULT '', enabled INTEGER DEFAULT 1,
-              rpm INTEGER DEFAULT 0, minute INTEGER DEFAULT 0, used INTEGER DEFAULT 0
+              name TEXT PRIMARY KEY, description TEXT DEFAULT '', inputs TEXT DEFAULT '[]', enabled INTEGER DEFAULT 1,
+              rpm INTEGER DEFAULT 0, last_seen INTEGER, revision INTEGER DEFAULT 0
             );
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS catalogs(
@@ -101,19 +114,95 @@ class Store:
               id INTEGER PRIMARY KEY, ts INTEGER, name TEXT, outcome TEXT, elapsed INTEGER
             );
         """)
-        self.revision = self.db.execute(
-            """SELECT coalesce(max(revision),0) FROM
-               (SELECT revision FROM catalogs UNION ALL SELECT revision FROM discovery_failure)"""
-        ).fetchone()[0]
-        with self.db:
-            # Old rows retain their policies, but have no verified last-seen date.
-            if "last_seen" not in {
-                r["name"] for r in self.db.execute("PRAGMA table_info(tools)")
-            }:
-                self.db.execute("ALTER TABLE tools ADD COLUMN last_seen INTEGER")
-            self.db.execute(
-                "INSERT OR IGNORE INTO tools(name,rpm) VALUES('',?)", (initial_limit,)
-            )
+        self.revision = 0
+        self.db.execute("INSERT INTO tools(name) VALUES('')")
+
+    async def restore(self):
+        async with self.lock:
+            if self.ready:
+                return True
+            try:
+                data = await self.state.read_policy()
+                features = data.pop("features", self.features)
+                self.validate_features(features)
+                self.features.update(features)
+                catalog = None
+                if "catalog" in data:
+                    try:
+                        catalog = discovery.read_catalog(data.pop("catalog"))
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        self.catalog_warning = "unavailable"
+                settings = []
+                for key, values in data.items():
+                    enabled, rpm = values
+                    name = "" if key == "server" else key.removeprefix("tool:")
+                    if (
+                        (
+                            key != "server"
+                            and (
+                                not key.startswith("tool:")
+                                or not discovery.valid_name(name)
+                            )
+                        )
+                        or type(enabled) is not bool
+                        or type(rpm) is not int
+                        or not 0 <= rpm <= 999999
+                    ):
+                        raise ValueError("Invalid policy")
+                    settings.append((name, enabled, rpm))
+                with self.db:
+                    self.db.executemany(
+                        """INSERT INTO tools(name,enabled,rpm) VALUES(?,?,?)
+                        ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,rpm=excluded.rpm""",
+                        settings,
+                    )
+                    # Restore only display metadata. Access rules come from policy,
+                    # including for tools that already have a disabled/limit row.
+                    if catalog is not None and self.revision == 0:
+                        seen, rows, legacy = catalog
+                        self.catalog_warning = "names-only" if legacy and rows else None
+                        self.db.execute("DELETE FROM catalogs WHERE scope='snapshot'")
+                        self.db.execute(
+                            "INSERT INTO catalogs VALUES('snapshot',0,?,'snapshot')",
+                            (seen,),
+                        )
+                        self.db.executemany(
+                            """INSERT INTO tools(name,description,last_seen,inputs) VALUES(?,?,?,?)
+                            ON CONFLICT(name) DO UPDATE SET description=excluded.description,
+                            last_seen=excluded.last_seen,inputs=excluded.inputs""",
+                            rows.values(),
+                        )
+                        self.db.executemany(
+                            "INSERT INTO members VALUES('snapshot',?)",
+                            ((n,) for n in rows),
+                        )
+                if not self.revision and self.features["activity"]:
+                    try:
+                        usage = await self.state.usage()
+                        with self.db:
+                            self.db.executemany(
+                                "INSERT OR REPLACE INTO usage VALUES(?,?,?,?,?)", usage
+                            )
+                    except redis_state.FAILURES:
+                        pass  # A metrics outage must not override access policy.
+                self.ready = True
+            except redis_state.FAILURES:
+                return False
+            return True
+
+    async def save_catalog(self, scan):
+        async with self.lock:
+            latest = self.db.execute(
+                "SELECT revision,seen FROM catalogs ORDER BY revision DESC LIMIT 1"
+            ).fetchone()
+            if not latest or latest["revision"] != scan.revision:
+                return
+            try:
+                await self.state.update("catalog", scan.catalog(latest["seen"]))
+                self.catalog_warning = None
+            except redis_state.FAILURES:
+                # The live list remains usable and the previous snapshot stays intact.
+                self.catalog_warning = "unsaved"
 
     def tool(self, name):
         return self.db.execute("SELECT * FROM tools WHERE name=?", (name,)).fetchone()
@@ -136,6 +225,7 @@ class Store:
         # A slower, earlier request must not undo a newer complete list.
         now = int(time.time())
         with self.db:
+            self.db.execute("DELETE FROM catalogs WHERE scope='snapshot'")
             changed = self.db.execute(
                 """INSERT INTO catalogs VALUES(?,?,?,?) ON CONFLICT(scope)
                    DO UPDATE SET revision=excluded.revision, seen=excluded.seen,
@@ -149,10 +239,14 @@ class Store:
             )
             self.db.execute("DELETE FROM members WHERE scope=?", (scan.scope,))
             self.db.executemany(
-                """INSERT INTO tools(name,description,last_seen) VALUES(?,?,?)
+                """INSERT INTO tools(name,description,last_seen,inputs,revision) VALUES(?,?,?,?,?)
                    ON CONFLICT(name) DO UPDATE SET description=excluded.description,
-                   last_seen=excluded.last_seen""",
-                ((name, desc, now) for name, desc in scan.tools.items()),
+                   last_seen=excluded.last_seen,inputs=excluded.inputs,revision=excluded.revision
+                   WHERE tools.revision < excluded.revision""",
+                (
+                    (name, desc, now, json.dumps(scan.inputs[name]), scan.revision)
+                    for name, desc in scan.tools.items()
+                ),
             )
             self.db.executemany(
                 "INSERT INTO members VALUES(?,?)",
@@ -168,13 +262,52 @@ class Store:
         }
         return [tool for tool in tools if tool["name"] not in disabled]
 
-    def change(self, body):
+    def validate_features(self, features):
+        if (
+            not isinstance(features, dict)
+            or features.keys() != self.features.keys()
+            or any(type(v) is not bool for v in features.values())
+        ):
+            raise ValueError("Invalid features")
+
+    async def set_features(self, features):
+        try:
+            self.validate_features(features)
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        async with self.lock:
+            if not self.ready:
+                raise web.HTTPServiceUnavailable()
+            # An owner must clear active limits explicitly before disabling them.
+            if (
+                not features["rateLimits"]
+                and self.db.execute("SELECT 1 FROM tools WHERE rpm > 0").fetchone()
+            ):
+                raise web.HTTPConflict()
+            try:
+                await self.state.update("features", features)
+            except redis_state.FAILURES:
+                self.ready = False
+                raise web.HTTPServiceUnavailable() from None
+            self.features.update(features)
+
+    async def change(self, body):
+        async with self.lock:
+            if not self.ready:
+                raise web.HTTPServiceUnavailable()
+            await self._change(body)
+
+    async def _change(self, body):
         if (
             not isinstance(body, dict)
             or "tool" not in body
             or set(body) - {"tool", "enabled", "limit"}
         ):
             raise web.HTTPBadRequest()
+        if ("enabled" in body and not self.features["toolControls"]) or (
+            "limit" in body and not self.features["rateLimits"]
+        ):
+            raise web.HTTPForbidden()
         name = body["tool"]
         if name is None:
             name = ""
@@ -192,37 +325,22 @@ class Store:
             or (not name and "enabled" in body)
         ):
             raise web.HTTPBadRequest()
+        try:
+            await self.state.update(
+                "tool:" + name if name else "server", [enabled, rpm]
+            )
+        except redis_state.FAILURES:
+            # A timeout can mean the write committed. Re-read before serving calls.
+            self.ready = False
+            raise web.HTTPServiceUnavailable() from None
         with self.db:
             self.db.execute(
                 "UPDATE tools SET enabled=?, rpm=? WHERE name=?", (enabled, rpm, name)
             )
 
-    def admit(self, row, server, minute):
-        with self.db:
-            for item in [server, row]:
-                if (
-                    item
-                    and item["rpm"]
-                    and item["minute"] == minute
-                    and item["used"] >= item["rpm"]
-                ):
-                    return False
-            self.db.execute(
-                """UPDATE tools SET used=CASE WHEN minute=? THEN used+1 ELSE 1 END, minute=?
-                              WHERE name='' OR name=?""",
-                (minute, minute, row["name"] if row else ""),
-            )
-        return True
-
-    def refund(self, label, minute):
-        with self.db:
-            self.db.execute(
-                """UPDATE tools SET used=used-1
-                   WHERE (name='' OR name=?) AND minute=? AND used>0""",
-                (label, minute),
-            )
-
-    def record(self, name, outcome, elapsed):
+    async def record(self, name, outcome, elapsed):
+        if not self.features["activity"]:
+            return
         now = int(time.time())
         hour = now // 3600
         with self.db:
@@ -240,6 +358,11 @@ class Store:
                 "DELETE FROM events WHERE id <= last_insert_rowid()-100 OR ts<?",
                 (now - 86400,),
             )
+
+        try:
+            await self.state.record(name, outcome, elapsed, hour)
+        except redis_state.FAILURES:
+            pass  # Never retry an increment that may already have committed.
 
     def overview(self):
         now = int(time.time())
@@ -279,28 +402,19 @@ class Store:
             "discoveryFailure": dict(failure) if failure else None,
             "lastDiscovery": latest["seen"] if latest else None,
             "discoverySource": latest["source"] if latest else None,
-            "usage": usage,
-            "events": events,
+            "catalogWarning": self.catalog_warning,
+            "usage": usage if self.features["activity"] else [],
+            "events": events if self.features["activity"] else [],
             "limit": self.tool("")["rpm"],
         }
 
 
-async def redis_command(client, config, command):
-    async with client.post(
-        config["url"],
-        headers={"Authorization": "Bearer " + config["token"]},
-        json=command,
-        allow_redirects=False,
-        timeout=ClientTimeout(total=4),
-    ) as response:
-        if response.status != 200:
-            raise ValueError("Redis unavailable")
-        return (await response.json())["result"]
-
-
 @web.middleware
 async def admin_headers(request, handler):
-    response = await handler(request)
+    try:
+        response = await handler(request)
+    except web.HTTPException as error:
+        response = web.Response(status=error.status)
     response.headers.update(
         {
             "Cache-Control": "no-store",
@@ -312,14 +426,20 @@ async def admin_headers(request, handler):
     return response
 
 
-def admin_app(store, plan, config):
-    app = web.Application(middlewares=[admin_headers], client_max_size=4096)
+def admin_app(store, plan, config, supervisor=None):
+    auth = dashboard_auth.DashboardAuth(store.state, config["admin"])
+    app = web.Application(middlewares=[admin_headers, auth.guard], client_max_size=4096)
+    auth.register(app)
 
     async def asset(request):
-        file = ROOT / (request.path[1:] or "index.html")
+        file = ROOT / {
+            **dict.fromkeys(dashboard_auth.PAGES, "index.html"),
+            "/login": "signin.html",
+        }.get(request.path, request.path[1:])
         return web.FileResponse(file)
 
     async def overview(request):
+        ready = await store.restore()
         return web.json_response(
             dict(
                 **store.overview(),
@@ -327,35 +447,69 @@ def admin_app(store, plan, config):
                 transport=plan["transport"],
                 runtime=plan["runtime"],
                 url=config["url"],
-                redis=bool(config.get("redis")),
+                isOwner=request[dashboard_auth.OWNER],
+                redis=True,
+                policyReady=ready,
+                status=supervisor.status() if supervisor else "running",
+                auth=plan.get("auth", "bearer"),
+                features=store.features,
                 serverAuth=bool(config.get("serverAuth")),
+                oauth=plan.get("oauth"),
             )
         )
 
-    def require_admin(request):
-        # Basic auth is enforced by the separate Box URL. Mutations also require a
-        # same-origin browser request and a non-simple header. Never enable CORS.
-        if (
-            request.headers.get("Origin") != config["admin"]
-            or request.headers.get("X-MCP-Box") != "dashboard"
-            or request.content_type != "application/json"
-        ):
-            raise web.HTTPForbidden()
+    async def docs(request):
+        if not await store.restore():
+            raise web.HTTPServiceUnavailable()
+        tools = []
+        overview = store.overview()
+        for item in overview["tools"]:
+            if item["enabled"]:
+                tools.append(
+                    {
+                        "name": item["name"],
+                        "description": item["description"],
+                        "inputs": json.loads(store.tool(item["name"])["inputs"]),
+                        "limit": item["rpm"],
+                    }
+                )
+        return web.json_response(
+            {
+                "name": plan["name"],
+                "url": config["url"],
+                "auth": "server"
+                if config.get("serverAuth")
+                else plan.get("auth", "bearer"),
+                "oauth": plan.get("oauth"),
+                "tools": tools,
+                "status": supervisor.status() if supervisor else "running",
+                "isOwner": request[dashboard_auth.OWNER],
+                "activityEnabled": store.features["activity"],
+                "transport": plan["transport"],
+                "runtime": plan["runtime"],
+                "lastDiscovery": overview["lastDiscovery"],
+                "snapshot": overview["discoverySource"] == "snapshot",
+                "catalogWarning": store.catalog_warning,
+                "limit": store.tool("")["rpm"],
+            }
+        )
 
     async def policy(request):
-        require_admin(request)
         try:
-            store.change(await request.json())
+            await store.change(await request.json())
         except (ValueError, UnicodeError):
             raise web.HTTPBadRequest()
         return await overview(request)
 
     refresh_lock = asyncio.Lock()
 
-    async def refresh(request):
-        require_admin(request)
+    async def refresh(request=None):
+        if supervisor and supervisor.state != "running":
+            raise web.HTTPServiceUnavailable()
         if config.get("serverAuth"):
             return web.json_response({"error": "authentication"}, status=403)
+        if not await store.restore():
+            raise web.HTTPServiceUnavailable()
         if refresh_lock.locked():
             raise web.HTTPConflict()
         url = upstream_url(plan)
@@ -367,9 +521,14 @@ def admin_app(store, plan, config):
                     timeout=30,
                 )
                 store.publish(scan, "dashboard")
+                await store.save_catalog(scan)
+                if supervisor:
+                    (supervisor.root / "discovery-failed").unlink(missing_ok=True)
             except PermissionError:
                 store.fail_scan(scan, "authentication")
-                return web.json_response({"error": "authentication"}, status=403)
+                raise web.HTTPForbidden(
+                    text='{"error":"authentication"}', content_type="application/json"
+                ) from None
             except (
                 asyncio.TimeoutError,
                 ClientError,
@@ -379,11 +538,43 @@ def admin_app(store, plan, config):
                 AttributeError,
             ):
                 store.fail_scan(scan)
-                return web.json_response({"error": "discovery"}, status=502)
+                raise web.HTTPBadGateway(
+                    text='{"error":"discovery"}', content_type="application/json"
+                ) from None
         return web.json_response({"ok": True})
 
-    for path in ["/", "/dashboard.js", "/dashboard.css"]:
+    async def features(request):
+        if not await store.restore():
+            raise web.HTTPServiceUnavailable()
+        await store.set_features(await dashboard_auth.payload(request))
+        return await overview(request)
+
+    async def settings(request):
+        if request.method == "POST":
+            if refresh_lock.locked() or await auth.execute(
+                "EXISTS", auth.prefix + "redeploy"
+            ):
+                raise web.HTTPConflict()
+            request = request.clone(client_max_size=300 * 1024)
+            await supervisor.apply(await dashboard_auth.payload(request))
+        return web.json_response(supervisor.describe())
+
+    if supervisor:
+        supervisor.refresh = refresh
+        supervisor.save_runtime = store.state.save_runtime
+        app.router.add_get("/api/settings", settings)
+        app.router.add_post("/api/settings", settings)
+    app.router.add_post("/api/features", features)
+    for path in [
+        *dashboard_auth.PAGES,
+        "/login",
+        "/signin.js",
+        "/docs.js",
+        "/dashboard.js",
+        "/dashboard.css",
+    ]:
         app.router.add_get(path, asset)
+    app.router.add_get("/api/docs", docs)
     app.router.add_get("/api/overview", overview)
     app.router.add_post("/api/policy", policy)
     app.router.add_post("/api/refresh", refresh)
@@ -413,11 +604,71 @@ def upstream_url(plan):
     return f"http://127.0.0.1:{plan['port']}{plan['path']}"
 
 
+def provider_auth(client, plan, config):
+    # Only deployments using gateway OAuth install PyJWT.
+    if __package__:
+        from .provider_auth import ProviderAuth
+    else:
+        from provider_auth import ProviderAuth
+    return ProviderAuth(client, plan["oauth"], config["url"])
+
+
+async def check_private_mcp(client, plan, config):
+    try:
+        client_registration = await provider_auth(client, plan, config).check()
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        ClientError,
+        asyncio.TimeoutError,
+        RecursionError,
+        OverflowError,
+    ):
+        raise SystemExit(
+            "Cannot verify provider discovery and signing keys. Check --issuer and enable OAuth on your provider."
+        ) from None
+    scan = discovery.Scan(discovery.BASIC_SCOPE, 1)
+    try:
+        await asyncio.wait_for(
+            discovery.refresh(scan, upstream_url(plan), config["version"]), 60
+        )
+    except PermissionError:
+        raise SystemExit(
+            "The private MCP requires authentication. Use --server-auth for a server with its own OAuth."
+        ) from None
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        ClientError,
+        asyncio.TimeoutError,
+        AttributeError,
+        RecursionError,
+    ):
+        raise SystemExit(
+            "Could not initialize the private MCP and list tools. Check its command, port and path."
+        ) from None
+    await redis_state.RedisState(client, config).update(
+        "catalog", scan.catalog(int(time.time()))
+    )
+    print(
+        json.dumps(
+            {"tools": len(scan.tools), "clientRegistration": client_registration}
+        )
+    )
+
+
 class Gateway:
     def __init__(self, store, client, plan, config, streams=None):
         self.streams = streams or client
         self.store, self.client, self.plan, self.config = store, client, plan, config
         self.url = upstream_url(plan)
+        self.provider = None
+        if plan.get("auth") == "oauth":
+            self.provider = provider_auth(client, plan, config)
+        elif plan.get("oauth") is not None:
+            raise ValueError("Inconsistent OAuth configuration")
         self.tracker = discovery.Tracker(store, plan.get("auth") == "bearer")
         self.oauth = plan.get("transport") == "http" and plan.get("auth") in (
             "server",
@@ -436,6 +687,8 @@ class Gateway:
     def routes(self, app):
         path = self.plan["path"]
         app.router.add_route("*", path, self.handle)
+        if self.provider:
+            self.provider.register(app)
         if self.oauth:
             if self.login:
                 self.login.register(app, self.metadata)
@@ -490,6 +743,8 @@ class Gateway:
 
     def forward_headers(self, request):
         forwarded = headers(request.headers)
+        if self.provider:
+            return self.provider.forward_headers(forwarded)
         if self.oauth:
             # Publish only the Box origin. Never trust client-supplied forwarding headers.
             forwarded = {
@@ -517,7 +772,9 @@ class Gateway:
                 self.login = oauth_routes.LoginRoutes(
                     self.client, self.plan, self.config, self.external
                 )
-                await self.login.discover(self.challenge, ROOT / "oauth-routes.json")
+                await self.login.discover(
+                    self.challenge, oauth_routes.route_cache(ROOT)
+                )
                 return
             except (ClientError, asyncio.TimeoutError, oauth_routes.NotReady):
                 await asyncio.sleep(delay)
@@ -555,18 +812,14 @@ class Gateway:
             self.challenge = response.headers["WWW-Authenticate"]
 
     def counter_key(self, minute):
-        return f"mcp-box:{self.config['id']}:limit:{minute}"
+        return self.store.state.prefix + f"limit:{minute}"
 
     async def refund(self, label, minute):
-        redis = self.config.get("redis")
-        if not redis:
-            self.store.refund(label, minute)
+        if not self.store.features["rateLimits"]:
             return
         try:
-            await redis_command(
-                self.client,
-                redis,
-                ["EVAL", REFUND, 1, self.counter_key(minute), "tool:" + label],
+            await self.store.state.execute(
+                "EVAL", REFUND, 1, self.counter_key(minute), "tool:" + label
             )
         except (asyncio.TimeoutError, ClientError, ValueError, KeyError, TypeError):
             # Don't retry a possibly completed decrement or mask the challenge.
@@ -575,43 +828,38 @@ class Gateway:
     async def authorize(self, name, rpc, row, minute):
         server = self.store.tool("")
         if row and not row["enabled"]:
-            self.store.record(name, "disabled", 0)
+            await self.store.record(name, "disabled", 0)
             return rpc_error(rpc, 403, -32003, "This tool is disabled")
+        if not self.store.features["rateLimits"]:
+            return None
         # Never create unbounded metric series from client-supplied names.
         label = name if row else ""
-        redis = self.config.get("redis")
-        if redis:
-            key = self.counter_key(minute)
-            try:
-                allowed = await redis_command(
-                    self.client,
-                    redis,
-                    [
-                        "EVAL",
-                        ADMIT,
-                        1,
-                        key,
-                        "tool:" + label,
-                        server["rpm"],
-                        row["rpm"] if row else 0,
-                    ],
-                )
-                if allowed not in (0, 1):
-                    raise ValueError()
-            except (asyncio.TimeoutError, ClientError, ValueError, KeyError, TypeError):
-                self.store.record(label, "error", 0)
-                return rpc_error(rpc, 503, -32005, "Rate counter unavailable")
-            # An operator may have disabled the tool during the Redis round trip.
-            latest = self.store.tool(name)
-            if latest and not latest["enabled"]:
-                if allowed:
-                    await self.refund(label, minute)
-                self.store.record(name, "disabled", 0)
-                return rpc_error(rpc, 403, -32003, "This tool is disabled")
-        else:
-            allowed = self.store.admit(row, server, minute)
+        try:
+            allowed = await self.store.state.execute(
+                "EVAL",
+                ADMIT,
+                2,
+                self.counter_key(minute),
+                self.store.state.policy,
+                "tool:" + label,
+                server["rpm"],
+                row["rpm"] if row else 0,
+            )
+            if allowed not in (0, 1):
+                self.store.ready = False
+                raise ValueError()
+        except redis_state.FAILURES:
+            return rpc_error(rpc, 503, -32005, "Rate counter unavailable")
+        latest = self.store.tool(name)
+        if not self.store.ready or (latest and not latest["enabled"]):
+            if allowed:
+                await self.refund(label, minute)
+            if not self.store.ready:
+                return rpc_error(rpc, 503, -32005, "Policy unavailable")
+            await self.store.record(name, "disabled", 0)
+            return rpc_error(rpc, 403, -32003, "This tool is disabled")
         if not allowed:
-            self.store.record(label, "limited", 0)
+            await self.store.record(label, "limited", 0)
             return rpc_error(
                 rpc,
                 429,
@@ -622,6 +870,19 @@ class Gateway:
         return None
 
     async def handle(self, request):
+        if self.provider:
+            if request.method == "OPTIONS":
+                return self.provider.preflight()
+            identity = await self.provider.authenticate(request)
+            request[discovery.OAUTH_IDENTITY] = discovery.fingerprint(*identity)
+            # Sessions belong to the signed-in user and client, even across
+            # token refresh. An unknown session after wake needs reinitialization.
+            sessions = request.headers.getall("Mcp-Session-Id", [])
+            if sessions and (
+                len(sessions) != 1
+                or self.tracker.owner(request) not in self.tracker.sessions
+            ):
+                raise web.HTTPNotFound(text="Unknown MCP session")
         if request.method not in ("POST", "GET", "DELETE") and not (
             self.oauth and request.method == "OPTIONS"
         ):
@@ -640,6 +901,8 @@ class Gateway:
             except (ValueError, UnicodeError, RecursionError):
                 raise web.HTTPBadRequest(text="Expected one JSON-RPC message")
         method = rpc.get("method")
+        if method in ("tools/list", "tools/call") and not await self.store.restore():
+            return rpc_error(rpc, 503, -32005, "Dashboard policy unavailable")
         scan = None
         if method == "tools/list":
             try:
@@ -675,7 +938,9 @@ class Gateway:
         stream = None
         try:
             target = self.url + (
-                "?" + request.rel_url.raw_query_string if request.query_string else ""
+                "?" + request.rel_url.raw_query_string
+                if request.query_string and not self.provider
+                else ""
             )
             forwarded = self.forward_headers(request)
             client = self.streams if request.method == "GET" else self.client
@@ -695,6 +960,8 @@ class Gateway:
                 ):
                     await self.refund(tool, minute)
                 out_headers = headers(response.headers)
+                if self.provider:
+                    out_headers = self.provider.response_headers(out_headers)
                 if (
                     self.oauth
                     and not self.config["serverAuth"]
@@ -706,6 +973,7 @@ class Gateway:
                     auth = response.headers.get("WWW-Authenticate", "").split()
                     if auth and auth[0].lower() == "bearer":
                         self.config["serverAuth"] = True
+                        self.plan["auth"] = "server"
                 if method == "initialize" and response.status == 200:
                     self.tracker.initialized(
                         request, response.headers.get("Mcp-Session-Id"), rpc
@@ -724,7 +992,7 @@ class Gateway:
                         await out.write(chunk)
                     return out
 
-                def inspect(data):
+                async def inspect(data):
                     nonlocal outcome, scan
                     reply = json.loads(data)
                     result = reply.get("result")
@@ -745,6 +1013,8 @@ class Gateway:
                             if scan is None or "error" in reply:
                                 raise ValueError("Invalid tools/list reply")
                             self.tracker.page(request, scan, result)
+                            if not result.get("nextCursor"):
+                                await self.store.save_catalog(scan)
                             scan = None
                             return json.dumps(reply).encode()
                     return data
@@ -758,7 +1028,7 @@ class Gateway:
                     async for event in discovery.events(response.content):
                         payload = discovery.payload(event)
                         if payload:
-                            filtered = inspect(payload)
+                            filtered = await inspect(payload)
                             if filtered != payload:
                                 meta = [
                                     line
@@ -776,7 +1046,7 @@ class Gateway:
                 return web.Response(
                     status=response.status,
                     headers=out_headers,
-                    body=inspect(data) if data else b"",
+                    body=await inspect(data) if data else b"",
                 )
         except (
             asyncio.TimeoutError,
@@ -798,7 +1068,7 @@ class Gateway:
             if scan is not None:
                 self.store.fail_scan(scan)
             if tool is not None:
-                self.store.record(
+                await self.store.record(
                     tool, outcome, round((time.monotonic() - start) * 1000)
                 )
 
@@ -816,17 +1086,32 @@ async def main():
     plan = json.loads((ROOT / "deployment.json").read_text())
     config = json.loads((ROOT / "dashboard.json").read_text())
     options = plan["dashboard"]
-    # Deployment explicitly runs this probe once. A counter outage on a later
-    # boot must not prevent the admin UI or MCP discovery from coming online.
+    if sys.argv[1:] == ["--check-mcp"]:
+        runtime.select_url(plan, config)
+        async with ClientSession(cookie_jar=DummyCookieJar()) as client:
+            await check_private_mcp(client, plan, config)
+        return
+    # Only deployment may initialize a policy. Wake must never recreate a lost policy.
+    if sys.argv[1:] == ["--check-restore"]:
+        async with ClientSession(cookie_jar=DummyCookieJar()) as client:
+            store = Store(
+                redis_state.RedisState(client, config), options.get("features")
+            )
+            try:
+                if not await store.restore():
+                    raise SystemExit("Could not restore the existing dashboard policy")
+            finally:
+                store.db.close()
+        return
     if sys.argv[1:] == ["--check-redis"]:
         async with ClientSession(cookie_jar=DummyCookieJar()) as client:
             try:
-                if await redis_command(client, config["redis"], ["PING"]) == "PONG":
-                    return
-            except (asyncio.TimeoutError, ClientError, KeyError, TypeError, ValueError):
-                pass
-        raise SystemExit("Dashboard Redis health check failed")
-    store = Store(ROOT / "dashboard.db", options["rateLimit"])
+                await redis_state.RedisState(client, config).initialize(
+                    options["rateLimit"], options.get("disabled", [])
+                )
+                return
+            except redis_state.FAILURES:
+                raise SystemExit("Dashboard Redis write check failed") from None
     timeout = ClientTimeout(total=None, sock_connect=5)
     # Quiet GET subscriptions can live indefinitely. Keep them out of the
     # request/Redis pool and bound the wait for a free subscription slot.
@@ -838,47 +1123,27 @@ async def main():
             cookie_jar=DummyCookieJar(),
         ) as streams,
     ):
-        child = await asyncio.create_subprocess_exec(
-            *sys.argv[1:], start_new_session=True
+        store = Store(redis_state.RedisState(client, config), options.get("features"))
+        supervisor = runtime.Runtime(
+            ROOT,
+            sys.argv[1:],
+            plan,
+            config,
+            lambda current, urls: Gateway(store, client, current, urls, streams),
+            serve,
         )
-        runners = []
-
-        def stop():
-            if child.returncode is None:
-                try:
-                    os.killpg(child.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            asyncio.get_running_loop().add_signal_handler(sig, stop)
+        shutdown = asyncio.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            asyncio.get_running_loop().add_signal_handler(sig, shutdown.set)
+        admin = await serve(
+            admin_app(store, plan, config, supervisor), options["adminPort"]
+        )
         try:
-            # The Box preview holds the first wake request until our port opens.
-            for _ in range(450):
-                if child.returncode is not None:
-                    raise RuntimeError("MCP server exited during startup")
-                try:
-                    _, writer = await asyncio.open_connection("127.0.0.1", plan["port"])
-                    writer.close()
-                    await writer.wait_closed()
-                    break
-                except OSError:
-                    await asyncio.sleep(0.2)
-            else:
-                raise RuntimeError("MCP server did not listen on its configured port")
-            app = web.Application(client_max_size=MAX_MESSAGE)
-            gateway = Gateway(store, client, plan, config, streams)
-            await gateway.check_auth()
-            gateway.routes(app)
-            runners.append(
-                await serve(admin_app(store, plan, config), options["adminPort"])
-            )
-            runners.append(await serve(app, options["gatewayPort"]))
-            await child.wait()
+            supervisor.task = asyncio.create_task(supervisor.restart(initial=True))
+            await shutdown.wait()
         finally:
-            stop()
-            for runner in runners:
-                await runner.cleanup()
+            await admin.cleanup()
+            await supervisor.close()
             store.db.close()
 
 

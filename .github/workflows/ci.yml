@@ -34,6 +34,11 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run test:package
+      - name: Check dashboard in Chromium
+        if: matrix.node == '24'
+        run: |
+          npx playwright install --with-deps chromium --only-shell
+          npm run test:browser
 
   dashboard:
     name: Dashboard (Python ${{ matrix.python }})

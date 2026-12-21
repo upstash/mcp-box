@@ -38,7 +38,7 @@ class OAuthRoutes(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         client = ClientSession(cookie_jar=DummyCookieJar())
         self.addAsyncCleanup(client.close)
-        store = Store(self.root / "test.db", 0)
+        store = Store(None)
         self.addCleanup(store.db.close)
         plan = {
             "transport": "http",
@@ -167,6 +167,21 @@ class OAuthRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await again.get("/authorize", allow_redirects=False)).status, 302
         )
+
+    async def test_new_release_discovers_new_paths_and_rollback_keeps_previous_pin(
+        self,
+    ):
+        await self.start()
+        release = self.root / "releases" / ("a" * 32)
+        (release / "app").mkdir(parents=True)
+        self.fields["token_endpoint"] = ORIGIN + "/new-token"
+        with patch("pathlib.Path.cwd", return_value=release / "app"):
+            new = await self.start()
+        self.assertEqual((await new.post("/new-token", json={})).status, 200)
+        self.assertEqual((await new.post("/token", json={})).status, 404)
+        previous = await self.start()
+        self.assertEqual((await previous.post("/token", json={})).status, 200)
+        self.assertEqual((await previous.post("/new-token", json={})).status, 404)
 
     async def test_unusable_issuer_never_pins_a_partial_route_set(self):
         for key, value in [

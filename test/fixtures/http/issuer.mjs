@@ -6,7 +6,9 @@ const { MCP_BOX_ORIGIN: origin, TEST_LOGIN, PORT, HOST } = process.env;
 if (!origin || !TEST_LOGIN) throw Error("Missing fixture environment");
 const resource = origin + "/rpc";
 const issuer = origin + "/tenant";
-const redirect = "http://127.0.0.1:8365/callback";
+// The fixed SDK client's redirect is still registered after a fixture restart.
+let redirect = "http://127.0.0.1:8365/callback",
+  state;
 let challenge, code, token, refresh, session;
 createServer(async (req, res) => {
   const url = new URL(req.url, origin);
@@ -38,8 +40,23 @@ createServer(async (req, res) => {
           code_challenge_methods_supported: ["S256"],
           token_endpoint_auth_methods_supported: ["none"],
         });
-      case "/register":
-        return json({ ...JSON.parse(body), client_id: "test" }, 201);
+      case "/register": {
+        const registration = JSON.parse(body);
+        const uri = new URL(registration.redirect_uris[0]);
+        if (
+          uri.hostname !== "127.0.0.1" ||
+          uri.protocol !== "http:" ||
+          !uri.port ||
+          uri.pathname !== "/callback" ||
+          uri.search ||
+          uri.hash ||
+          uri.username ||
+          uri.password
+        )
+          return deny();
+        redirect = uri.href;
+        return json({ ...registration, client_id: "test" }, 201);
+      }
       case "/authorize":
         if (
           url.searchParams.get("redirect_uri") !== redirect ||
@@ -48,6 +65,7 @@ createServer(async (req, res) => {
         )
           return deny();
         challenge = url.searchParams.get("code_challenge");
+        state = url.searchParams.get("state");
         session = randomUUID();
         return res
           .writeHead(302, {
@@ -65,7 +83,13 @@ createServer(async (req, res) => {
         code = randomUUID();
         session = undefined;
         return res
-          .writeHead(303, { Location: redirect + "?code=" + code })
+          .writeHead(303, {
+            Location:
+              redirect +
+              "?code=" +
+              code +
+              (state ? "&state=" + encodeURIComponent(state) : ""),
+          })
           .end();
       case "/token":
         if (form.get("resource") !== resource) return deny();
@@ -103,7 +127,24 @@ createServer(async (req, res) => {
                 serverInfo: { name: "issuer-fixture", version: "1" },
               }
             : method === "tools/list"
-              ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+              ? {
+                  tools: [
+                    {
+                      name: "echo",
+                      description: "Echo a message",
+                      inputSchema: {
+                        type: "object",
+                        properties: {
+                          message: {
+                            type: "string",
+                            default: "fixture-default",
+                          },
+                        },
+                        required: ["message"],
+                      },
+                    },
+                  ],
+                }
               : { content: [{ type: "text", text: "ok" }] };
         return json({ jsonrpc: "2.0", id, result });
       }

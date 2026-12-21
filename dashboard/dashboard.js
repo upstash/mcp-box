@@ -1,4 +1,4 @@
-"use strict";
+import { agentPrompt, renderDocs } from "./docs.js";
 const $ = (id) => document.getElementById(id);
 const number = (n) => n.toLocaleString();
 const labels = {
@@ -19,9 +19,17 @@ const duration = (ms) =>
     : ms < 1000
       ? Math.round(ms) + " ms"
       : (ms / 1000).toFixed(2) + " s";
+let view = location.pathname;
+const overview = () => view === "/" || view === "/activity";
 let data,
-  activity = false,
+  header,
+  docsRequest,
+  activity = view === "/activity",
+  settingsOpen = view === "/settings",
+  firstLoad = true,
   list = "tools",
+  sortBy = "",
+  ascending = true,
   editing = null,
   pending = false,
   noticeTimer;
@@ -58,32 +66,131 @@ function counts(rows) {
     total.ms += row.elapsed;
   }
   total.calls = total.ok + total.error + total.blocked;
-  total.avg = duration(
+  total.latency =
     total.calls > total.blocked
       ? total.ms / (total.calls - total.blocked)
-      : null,
-  );
+      : null;
+  total.avg = duration(total.latency);
   return total;
 }
+const hoursShown = () => Number($("hours").value);
+const startHour = () => Math.floor(data.now / 3600) - hoursShown() + 1;
+const recentUsage = () => data.usage.filter((row) => row.hour >= startHour());
 function drawChart() {
   if (!data) return;
-  plot($("spark"), true);
-  if (activity) plot($("chart"), false);
+  if (!overview() || !data.features.activity) return;
+  const first = startHour();
+  const hours = Array.from({ length: hoursShown() }, (_, i) =>
+    counts(data.usage.filter((r) => r.hour === first + i)),
+  );
+  for (const key of ["calls", "blocked", "errors", "latency"]) {
+    const values = hours.map((h) => h[key === "errors" ? "error" : key]);
+    const text = $(key),
+      host = $("spark-" + key);
+    // Restore the element before measuring it after a compact viewport or
+    // a no-data refresh. Hidden elements report zero for offsetLeft.
+    host.hidden = false;
+    host.hidden =
+      !hours.some((h) => h.calls) ||
+      values.every((v) => v === null) ||
+      text.offsetWidth + 10 > host.offsetLeft - text.offsetLeft;
+    if (!host.hidden) sparkline(host, values);
+  }
+  if (activity) plot($("chart"), first, hours);
 }
-function plot(host, compact) {
+function sparkline(host, values) {
+  const ns = "http://www.w3.org/2000/svg";
+  const element = (tag, attrs) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs))
+      el.setAttribute(key, value);
+    return el;
+  };
+  const svg = element("svg", {
+    viewBox: "0 0 138 44",
+    preserveAspectRatio: "none",
+  });
+  const gradient = element("linearGradient", {
+    id: host.id + "-fill",
+    x1: 0,
+    x2: 0,
+    y1: 0,
+    y2: 1,
+  });
+  gradient.append(
+    element("stop", {
+      offset: 0,
+      "stop-color": "currentColor",
+      "stop-opacity": 0.24,
+    }),
+    element("stop", {
+      offset: 1,
+      "stop-color": "currentColor",
+      "stop-opacity": 0,
+    }),
+  );
+  svg.append(gradient);
+  const peak = Math.max(1, ...values);
+  const dx = 138 / (values.length - 1);
+  // Leave gaps in latency when no calls completed during that hour.
+  const line = values.map((v, i) => [i * dx, 38 - (33 * v) / peak]);
+  let path = "";
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (values[i] === null) continue;
+    const [x, y] = line[i];
+    if (!path) {
+      start = x;
+      path = "M" + x + " " + y;
+    } else {
+      const middle = x - dx / 2;
+      path +=
+        " C" +
+        middle +
+        " " +
+        line[i - 1][1] +
+        " " +
+        middle +
+        " " +
+        y +
+        " " +
+        x +
+        " " +
+        y;
+    }
+    if (values[i + 1] != null) continue;
+    if (x === start)
+      svg.append(
+        element("circle", { cx: x, cy: y, r: 1.8, fill: "currentColor" }),
+      );
+    else
+      svg.append(
+        element("path", {
+          d: path + " V44 H" + start + " Z",
+          fill: "url(#" + gradient.id + ")",
+        }),
+        element("path", {
+          d: path,
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": 1.8,
+          "vector-effect": "non-scaling-stroke",
+        }),
+      );
+    path = "";
+  }
+  host.replaceChildren(svg);
+}
+function plot(host, first, hours) {
   const width = host.clientWidth,
     height = host.clientHeight;
   if (!width || !height) return;
-  const first = Math.floor(data.now / 3600) - 23;
-  const hours = Array.from({ length: 24 }, (_, i) =>
-    counts(data.usage.filter((r) => r.hour === first + i)),
-  );
   const peak = Math.max(1, ...hours.map((h) => h.calls));
   const step = Math.ceil(peak / 3);
-  const left = compact ? 0 : width < 500 ? 30 : 45,
-    span = (width - left - (compact ? 0 : 5)) / 24,
-    baseline = compact ? height : height - 24,
-    scale = compact ? height / peak : (baseline - 10) / (3 * step);
+  const left = width < 500 ? 30 : 45,
+    span = (width - left - 5) / hours.length,
+    baseline = height - 24,
+    scale = (baseline - 10) / (3 * step);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   function add(tag, attrs, text, parent = svg) {
     const el = document.createElementNS(svg.namespaceURI, tag);
@@ -93,19 +200,19 @@ function plot(host, compact) {
     parent.append(el);
     return el;
   }
-  for (let i = 0; !compact && i <= 3; i++) {
+  for (let i = 0; i <= 3; i++) {
     const y = baseline - i * step * scale;
     add("line", {
       x1: left,
       x2: width - 5,
       y1: y,
       y2: y,
-      stroke: "#e4e4e7",
+      stroke: "var(--line)",
       "stroke-dasharray": i ? "3 4" : "none",
     });
     add(
       "text",
-      { x: left - 10, y: y + 4, fill: "#71717a", "text-anchor": "end" },
+      { x: left - 10, y: y + 4, fill: "var(--muted)", "text-anchor": "end" },
       Intl.NumberFormat("en", { notation: "compact" }).format(step * i),
     );
   }
@@ -139,23 +246,6 @@ function plot(host, compact) {
       undefined,
       g,
     );
-    if (compact) {
-      const size = Math.max(2, h.calls * scale);
-      add(
-        "rect",
-        {
-          x: x + span * 0.14,
-          y: height - size,
-          width: span * 0.72,
-          height: size,
-          rx: 1.5,
-          fill: h.calls ? "var(--green)" : "var(--line)",
-        },
-        undefined,
-        g,
-      );
-      return;
-    }
     let y = baseline;
     for (const [key, color] of [
       ["ok", "var(--green)"],
@@ -179,19 +269,21 @@ function plot(host, compact) {
         g,
       );
     }
-    if (i % (width < 500 ? 6 : 3) === 0 || i === 23)
+    const last = i === hours.length - 1;
+    const stepSize = Math.ceil(hours.length / (width < 500 ? 4 : 8));
+    if ((i % stepSize === 0 && hours.length - 1 - i >= stepSize - 1) || last)
       add(
         "text",
         {
-          x: i === 23 ? width - 4 : x + span / 2,
+          x: last ? width - 4 : x + span / 2,
           y: height - 3,
-          fill: "#71717a",
-          "text-anchor": i === 23 ? "end" : "middle",
+          fill: "var(--muted)",
+          "text-anchor": last ? "end" : "middle",
         },
-        i === 23 ? "Now" : at,
+        last ? "Now" : at,
       );
   });
-  if (!compact && !data.usage.length)
+  if (!hours.some((h) => h.calls))
     add(
       "text",
       {
@@ -212,10 +304,17 @@ const timestamp = (ts) =>
     hour: "2-digit",
     minute: "2-digit",
   });
-function toolLabel(name, description, seen) {
+function toolLabel(name, description, seen, canOpenDocs) {
   const wrap = node("div", undefined, "tool"),
     text = node("div");
-  text.append(node("b", name || "Unknown tool"));
+  const label = node("b", name || "Unknown tool");
+  if (canOpenDocs) {
+    const link = node("a", name);
+    link.href = "/docs#" + new URLSearchParams({ tool: name });
+    link.title = "View tool documentation";
+    label.replaceChildren(link);
+  }
+  text.append(label);
   if (description) text.append(node("small", description));
   if (seen !== undefined)
     text.append(
@@ -230,12 +329,16 @@ function toolLabel(name, description, seen) {
   return wrap;
 }
 function renderTable() {
+  if (!data || !overview()) return;
+  $("list-title").textContent = activity ? "Recent calls" : "Tools";
+  $("scope").parentElement.hidden = activity;
+  $("filter").placeholder = activity ? "Search calls" : "Search tools";
+  $("filter").setAttribute("aria-label", $("filter").placeholder);
+
   const table = $("table"),
     body = table.tBodies[0],
     header = table.tHead;
   table.classList.toggle("activity", activity);
-  $("tools-tab").setAttribute("aria-pressed", String(!activity));
-  $("activity-tab").setAttribute("aria-pressed", String(activity));
   $("history").hidden = !activity;
 
   $("catalog").hidden =
@@ -249,10 +352,14 @@ function renderTable() {
     button.dataset.count = number(data[key].length);
   }
   const source =
-    data.discoverySource === "dashboard" ? "dashboard" : "MCP client";
+    data.discoverySource === "snapshot"
+      ? "Saved scan"
+      : data.discoverySource === "dashboard"
+        ? "Last scan by dashboard"
+        : "Last scan by MCP client";
   $("discovery").textContent = {
     tools: data.lastDiscovery
-      ? "Last scan by " + source + " · " + timestamp(data.lastDiscovery)
+      ? source + " · " + timestamp(data.lastDiscovery)
       : "Awaiting first tool list",
     otherTools: "Only in other clients’ last complete lists",
     inactiveTools: "Absent from all saved lists · Settings retained",
@@ -260,14 +367,97 @@ function renderTable() {
   header.replaceChildren();
   body.replaceChildren();
   const row = header.insertRow();
-  for (const title of activity
+  const features = data.features;
+  const show = [
+    true,
+    features.activity,
+    features.activity,
+    features.rateLimits,
+    features.toolControls,
+  ];
+  table.classList.toggle("compact-columns", !activity && show.some((x) => !x));
+  const titles = activity
     ? ["Tool", "Outcome", "Latency", "Time"]
-    : ["Tool", "Calls", "Avg. latency", "Rate limit", "Enabled"])
-    row.append(node("th", title));
+    : ["Tool", "Calls", "Avg. latency", "Rate limit", "Enabled"];
+  const columns = ["name", "calls", "latency", "rpm", "enabled"];
+  $("mobile-order").hidden = activity;
+  const order = $("order");
+  if (!activity) {
+    order.replaceChildren();
+    columns.forEach((key, i) => {
+      if (!show[i]) return;
+      for (const dir of ["asc", "desc"]) {
+        const label =
+          (i === 0 ? "Name" : titles[i]) + " " + (dir === "asc" ? "↑" : "↓");
+        const option = node("option", label);
+        option.value = key + "-" + dir;
+        order.append(option);
+      }
+    });
+    if (!show[columns.indexOf(sortBy)]) {
+      sortBy = "name";
+      ascending = true;
+    }
+    order.value = sortBy + (ascending ? "-asc" : "-desc");
+  }
+  titles.forEach((title, i) => {
+    const th = node("th", title);
+    th.scope = "col";
+    row.append(th);
+    if (activity) return;
+    th.hidden = !show[i];
+    const field = columns[i];
+    const button = node("button", title, "column");
+    if (field === sortBy)
+      th.setAttribute("aria-sort", ascending ? "ascending" : "descending");
+    button.append(
+      icon(field === sortBy ? (ascending ? "up" : "down") : "sort"),
+    );
+    button.onclick = () => {
+      ascending = sortBy === field ? !ascending : field === "name";
+      sortBy = field;
+      renderTable();
+      table.tHead.rows[0].cells[i].firstChild.focus({ preventScroll: true });
+    };
+    th.replaceChildren(button);
+  });
   const filter = $("filter").value.toLowerCase().trim();
-  const rows = (activity ? data.events : data[list]).filter((t) =>
-    t.name.toLowerCase().includes(filter),
+  const scope = activity ? "" : $("scope").value;
+  const sourceRows = activity
+    ? data.events.filter((event) => event.ts >= startHour() * 3600)
+    : data[list];
+  const rows = sourceRows.filter(
+    (t) =>
+      (t.name.toLowerCase().includes(filter) ||
+        (!activity && t.description?.toLowerCase().includes(filter))) &&
+      (!scope || Boolean(t.enabled) === (scope === "enabled")),
   );
+  $("list-size").textContent = number(rows.length);
+  const usage = new Map();
+  for (const row of recentUsage()) {
+    if (!usage.has(row.name)) usage.set(row.name, []);
+    usage.get(row.name).push(row);
+  }
+  const statsByName = new Map(
+    Array.from(usage, ([name, items]) => [name, counts(items)]),
+  );
+  const empty = counts([]);
+  if (!activity && sortBy && show[columns.indexOf(sortBy)]) {
+    const value = (item) => {
+      if (sortBy === "rpm") return item.rpm || data.limit || Infinity;
+      if (sortBy === "latency" || sortBy === "calls")
+        return (statsByName.get(item.name) || empty)[sortBy];
+      return item[sortBy];
+    };
+    rows.sort((a, b) => {
+      const x = value(a),
+        y = value(b);
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return (
+        (ascending ? 1 : -1) * (sortBy === "name" ? x.localeCompare(y) : x - y)
+      );
+    });
+  }
   for (const item of rows) {
     const tr = body.insertRow();
     tr.insertCell().append(
@@ -275,6 +465,7 @@ function renderTable() {
         item.name,
         item.description,
         list === "tools" || activity ? undefined : item.lastSeen,
+        !activity && list === "tools" && item.enabled,
       ),
     );
     if (activity) {
@@ -292,7 +483,7 @@ function renderTable() {
       continue;
     }
     tr.classList.toggle("off", !item.enabled);
-    const stats = counts(data.usage.filter((r) => r.name === item.name));
+    const stats = statsByName.get(item.name) || empty;
     tr.insertCell().textContent = number(stats.calls);
     tr.insertCell().textContent = stats.avg;
     const edit = node(
@@ -319,23 +510,48 @@ function renderTable() {
         item.name + (item.enabled ? " disabled" : " enabled"),
       );
     tr.insertCell().append(toggle);
+    Array.from(tr.cells).forEach((cell, i) => {
+      cell.hidden = !show[i];
+    });
   }
   $("empty").hidden = rows.length > 0;
-  $("empty").textContent = filter
-    ? "No matching tools"
-    : activity
-      ? "No recent calls"
-      : {
-          tools: data.lastDiscovery
-            ? "The latest list contains no tools."
-            : data.serverAuth
-              ? "Sign in through your MCP client and list tools there. Then refresh this page."
-              : "Refresh or connect an MCP client to discover tools.",
-          otherTools: "No additional tools from other clients.",
-          inactiveTools: "No inactive tools.",
-        }[list];
+  $("empty").textContent =
+    filter || scope
+      ? activity
+        ? "No matching calls"
+        : "No matching tools"
+      : activity
+        ? "No recent calls"
+        : {
+            tools: data.lastDiscovery
+              ? "The latest list contains no tools."
+              : data.serverAuth
+                ? ""
+                : "Refresh or connect an MCP client to discover tools.",
+            otherTools: "No additional tools from other clients.",
+            inactiveTools: "No inactive tools.",
+          }[list];
+  if (
+    !rows.length &&
+    !activity &&
+    !filter &&
+    !scope &&
+    list === "tools" &&
+    !data.lastDiscovery &&
+    data.serverAuth
+  ) {
+    const code = node("code", "mcp-box tools " + data.name + " --login");
+    $("empty").replaceChildren(
+      node("strong", "Waiting for the first tool list"),
+      node(
+        "p",
+        "List tools from an authorized MCP client, or run this command locally and refresh.",
+      ),
+      code,
+    );
+  }
   $("summary").textContent = activity
-    ? "Latest 100 tool calls · Local time"
+    ? "Latest 100 calls since startup · Local time"
     : list !== "tools"
       ? "Settings apply to all clients by tool name"
       : data.tools.filter((t) => t.enabled).length +
@@ -343,28 +559,34 @@ function renderTable() {
         data.tools.length +
         " tools enabled";
 }
-function render() {
+const hasActivity = (info) => info.features?.activity ?? info.activityEnabled;
+function renderHeader(info) {
+  header = info;
+  // The docs endpoint only returns a catalog after Redis has responded.
+  const ready = info.policyReady ?? true;
+  $("store-panel").hidden = false;
+  $("storage").textContent = ready ? "Redis connected" : "Redis unavailable";
+  $("storage").classList.toggle("offline", !ready);
   $("content").hidden = false;
-  const refreshLabel = data.serverAuth
-    ? "Refresh saved activity and tool lists"
-    : "Refresh data and discover tools";
-  $("reload").title = refreshLabel;
-  $("reload").setAttribute("aria-label", refreshLabel);
-  $("problem").hidden = !data.discoveryFailure;
-  if (data.discoveryFailure) {
-    $("problem").textContent =
-      data.discoveryFailure.reason === "authentication"
-        ? "This server requires a login. List tools in your authenticated MCP client, then reload the page."
-        : "Tool discovery failed at " +
-          timestamp(data.discoveryFailure.seen) +
-          ". " +
-          (data.lastDiscovery
-            ? "Showing the last complete list."
-            : "No complete list is available yet.");
+  $("team-open").hidden = $("settings-tab").hidden = !info.isOwner;
+  $("activity-tab").hidden = !hasActivity(info);
+  for (const link of document.querySelectorAll(".views a")) {
+    if (link.pathname === view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
-  document.title = data.name + " · MCP Box";
-  $("name").textContent = data.name;
-  $("updated").textContent = "Updated " + time(data.now);
+  const title = {
+    "/": "Overview",
+    "/activity": "Activity",
+    "/settings": "Settings",
+    "/team": "Team",
+    "/docs": "Documentation",
+  }[view];
+  document.title = title + " · " + info.name + " · MCP Box";
+  $("current-view").textContent = title;
+  $("name").textContent = info.name;
+  const state = info.status || "running";
+  $("health").textContent = statuses[state] || state;
+  $("health").dataset.state = state;
   $("meta").textContent = [
     {
       node: "Node.js",
@@ -372,17 +594,71 @@ function render() {
       golang: "Go",
       rust: "Rust",
       ruby: "Ruby",
-    }[data.runtime],
-    data.transport === "stdio" ? "stdio gateway" : "Streamable HTTP",
-    new URL(data.url).pathname,
-  ].join("  ·  ");
+    }[info.runtime],
+    info.transport === "stdio" ? "stdio gateway" : "Streamable HTTP",
+    info.oauth
+      ? info.oauth.provider === "clerk"
+        ? "Clerk OAuth"
+        : "WorkOS OAuth"
+      : info.serverAuth || info.auth === "server"
+        ? "Server OAuth"
+        : info.auth === "public"
+          ? "Public access"
+          : "Private token",
+    new URL(info.url).pathname,
+  ]
+    .filter(Boolean)
+    .join("  ·  ");
+  $("updated").textContent =
+    overview() && info.now ? "Updated " + time(info.now) : "";
+  $("reload").title =
+    overview() && !info.serverAuth && state === "running"
+      ? "Refresh data and discover tools"
+      : "Refresh " + title.toLowerCase();
+  $("reload").setAttribute("aria-label", $("reload").title);
+  $("hours").parentElement.hidden = !overview() || !hasActivity(info);
+}
+function render() {
+  if (view === "/docs") return;
+  $("workspace").hidden = false;
+  renderHeader(data);
+  syncView();
+  $("range").textContent = "Last " + hoursShown() + " hours";
+  document
+    .querySelector(".traffic")
+    .setAttribute("aria-label", $("range").textContent);
+
+  $("problem").hidden =
+    data.policyReady && !data.discoveryFailure && !data.catalogWarning;
+  if (!data.policyReady) {
+    $("problem").textContent =
+      "Redis policy unavailable. Tool calls are blocked until access is restored.";
+  } else if (data.discoveryFailure) {
+    $("problem").textContent =
+      data.discoveryFailure.reason === "authentication"
+        ? `Run mcp-box tools ${data.name} --login, then refresh this page.`
+        : "Tool discovery failed at " +
+          timestamp(data.discoveryFailure.seen) +
+          ". " +
+          (data.lastDiscovery
+            ? "Showing the last complete list."
+            : "No complete list is available yet.");
+  } else if (data.catalogWarning) {
+    const retry = data.serverAuth
+      ? `Run mcp-box tools ${data.name} --login and reload this page.`
+      : "Refresh the dashboard to scan again.";
+    const reason = {
+      "names-only": "The older saved list contains tool names only.",
+      unavailable: "The saved tool list could not be loaded.",
+      unsaved: "The current tool list could not be saved to Redis.",
+    }[data.catalogWarning];
+    $("problem").textContent = reason + " " + retry;
+  }
   $("limit-label").textContent = data.limit
     ? "Server limit " + number(data.limit) + "/min"
     : "Set server limit";
-  $("count").textContent = data.tools.length;
-  $("storage").textContent =
-    (data.redis ? "Upstash Redis" : "Box disk") + " rate counters";
-  const stats = counts(data.usage);
+  if (!overview()) return;
+  const stats = counts(recentUsage());
   for (const key of ["calls", "blocked", "errors"])
     $(key).textContent = number(stats[key === "errors" ? "error" : key]);
   $("latency").textContent = stats.avg;
@@ -400,14 +676,54 @@ async function rescan() {
     return "Discovery is already running. Try again shortly.";
   return "Tool discovery failed. The last complete list is unchanged.";
 }
+// Docs has a smaller response than the overview. Keep the table, filters and
+// settings in memory, and discard requests for tabs the user has left.
+async function loadDocs() {
+  docsRequest?.abort();
+  const request = new AbortController();
+  docsRequest = request;
+  $("workspace").hidden = true;
+  $("problem").hidden = true;
+  $("loading").hidden = !$("documentation").hidden;
+  $("reload").disabled = true;
+  try {
+    const response = await fetch("/api/docs", {
+      cache: "no-store",
+      signal: request.signal,
+    });
+    if (response.status === 401) return location.reload();
+    if (!response.ok) throw Error("Request failed");
+    const docs = await response.json();
+    if (request.signal.aborted) return;
+    renderHeader(docs);
+    renderDocs(docs, copy);
+  } catch {
+    if (request.signal.aborted) return;
+    $("documentation").hidden = true;
+    $("problem").textContent =
+      "Could not load documentation. Check the connection and refresh.";
+    $("problem").hidden = false;
+  } finally {
+    if (docsRequest === request) {
+      docsRequest = undefined;
+      $("loading").hidden = true;
+      $("reload").disabled = false;
+    }
+  }
+}
 async function update(change, confirmation, refresh = false) {
   if (pending) return;
   pending = true;
-  $("reload").disabled = true;
+  if (view !== "/docs") $("reload").disabled = true;
   $("form-error").textContent = "";
   try {
     let warning;
-    if (refresh && !data?.serverAuth) {
+    if (
+      refresh &&
+      overview() &&
+      !data?.serverAuth &&
+      ["running", "discovery-failed"].includes(data?.status)
+    ) {
       $("updated").textContent = "Discovering tools…";
       warning = await rescan();
       list = "tools";
@@ -420,8 +736,18 @@ async function update(change, confirmation, refresh = false) {
         : {},
       body: change ? JSON.stringify(change) : undefined,
     });
+    if (response.status === 401) return location.reload();
     if (!response.ok) throw Error("Request failed");
+    const initial = !data;
     data = await response.json();
+    if (view === "/docs") return;
+    if (
+      (!data.isOwner && (settingsOpen || view === "/team")) ||
+      (activity && !data.features.activity)
+    ) {
+      history.replaceState(null, "", "/");
+      setView("/");
+    }
     // Replacing table rows removes focus from the switch or dialog trigger.
     const trigger =
       change && change.tool != null
@@ -430,6 +756,19 @@ async function update(change, confirmation, refresh = false) {
           : "Rate limit for " + change.tool
         : null;
     render();
+    if (
+      firstLoad &&
+      view === "/" &&
+      data.isOwner &&
+      ["needs-configuration", "failed", "discovery-failed"].includes(
+        data.status,
+      )
+    ) {
+      navigate("/settings", true);
+    } else if (initial && view !== "/") {
+      loadView();
+    }
+    if (view !== "/" || data.status !== "starting") firstLoad = false;
     if (warning && !data.discoveryFailure) {
       $("problem").textContent = warning;
       $("problem").hidden = false;
@@ -447,6 +786,7 @@ async function update(change, confirmation, refresh = false) {
       notify(confirmation);
     }
   } catch {
+    if (view === "/docs") return;
     if (refresh) $("updated").textContent = "Refresh failed";
     const target = $("limits").open ? $("form-error") : $("problem");
     target.textContent = change
@@ -454,9 +794,11 @@ async function update(change, confirmation, refresh = false) {
       : "Could not load server data. Check the connection and refresh.";
     target.hidden = false;
   } finally {
-    $("loading").hidden = true;
     pending = false;
-    $("reload").disabled = false;
+    if (view !== "/docs") {
+      $("loading").hidden = true;
+      $("reload").disabled = false;
+    }
   }
 }
 function editLimit(item) {
@@ -492,30 +834,689 @@ $("form").onsubmit = (ev) => {
     "Rate limit updated",
   );
 };
-$("reload").onclick = () => update(null, null, true);
+$("reload").onclick = async () => {
+  if (view === "/docs") return loadDocs();
+  if (view === "/team" && data) {
+    await showMembers();
+    return;
+  }
+  if (settingsOpen && data && saving) return;
+  if (settingsOpen && data) {
+    if (
+      Array.from($("variables").querySelectorAll("input")).some(
+        (input) => input.value,
+      ) &&
+      !window.confirm("Discard unsaved environment changes and reload?")
+    )
+      return;
+    settings = undefined;
+    await update();
+    await openSettings();
+  } else await update(null, null, true);
+};
 for (const button of $("lists").children) {
   button.onclick = () => {
     list = button.dataset.list;
     renderTable();
   };
 }
-$("copy-url").onclick = async () => {
+async function copy(text, message) {
   try {
-    await navigator.clipboard.writeText(data.url);
-    notify("MCP URL copied");
+    await navigator.clipboard.writeText(text);
+    notify(message);
   } catch {
-    window.prompt("Copy the MCP URL", data.url);
+    $("copy-text").value = text;
+    $("copy-fallback").showModal();
+    $("copy-text").select();
+  }
+}
+$("close-copy").onclick = () => $("copy-fallback").close();
+$("copy-fallback").onclose = () => {
+  $("copy-text").value = "";
+};
+$("copy-url").onclick = () => copy(header.url, "MCP URL copied");
+$("copy-agent").onclick = $("client-prompt").onclick = () =>
+  copy(agentPrompt(header), "Agent prompt copied");
+function setView(path) {
+  if (view === "/team" && path !== view) {
+    teamVersion++;
+    clearInvite();
+    $("invite").reset();
+    $("members").replaceChildren();
+    members = [];
+    $("member-scope").value = "";
+    $("member-filter").value = "";
+    $("team-status").textContent = "";
+  }
+  view = path;
+  activity = view === "/activity";
+  settingsOpen = view === "/settings";
+}
+function loadView() {
+  if (view === "/team") showMembers();
+  if (settingsOpen) openSettings();
+}
+function navigate(path, replace = false, hash = "") {
+  if (
+    header &&
+    ((!header.isOwner && ["/team", "/settings"].includes(path)) ||
+      (path === "/activity" && !hasActivity(header)))
+  )
+    path = "/";
+  const target = path + hash;
+  if (location.pathname + location.hash !== target)
+    history[replace ? "replaceState" : "pushState"](null, "", target);
+  if (activity !== (path === "/activity")) $("filter").value = "";
+  $("notice").hidden = true;
+  $("problem").hidden = true;
+  setView(path);
+  firstLoad = false;
+  window.scrollTo(0, 0);
+  if (view === "/docs") {
+    clearTimeout(statusTimer);
+    if (hash) $("doc-filter").value = "";
+    if (header) renderHeader(header);
+    loadDocs();
+    return;
+  }
+  docsRequest?.abort();
+  docsRequest = undefined;
+  $("documentation").hidden = true;
+  $("loading").hidden = !!data;
+  $("reload").disabled = pending;
+  if (!data) {
+    // A direct link to Docs only fetched the enabled tool catalog.
+    if (header) renderHeader(header);
+    update();
+    return;
+  }
+  render();
+  loadView();
+}
+document.addEventListener("click", (event) => {
+  const link = event.target.closest(".views a, .brand, #table .tool a");
+  if (
+    !link ||
+    event.defaultPrevented ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey ||
+    event.button !== 0
+  )
+    return;
+  event.preventDefault();
+  if (link.classList.contains("brand")) {
+    $("filter").value = "";
+    $("scope").value = "";
+    list = "tools";
+  }
+  navigate(link.pathname, false, link.hash);
+});
+window.addEventListener("popstate", () =>
+  navigate(location.pathname, true, location.hash),
+);
+$("filter").oninput = renderTable;
+$("scope").onchange = renderTable;
+$("order").onchange = () => {
+  const [key, direction] = $("order").value.split("-");
+  sortBy = key;
+  ascending = direction === "asc";
+  renderTable();
+};
+$("hours").onchange = render;
+window.addEventListener("resize", drawChart);
+
+async function teamRequest(path, body) {
+  const response = await fetch(
+    "/api/" + path,
+    body
+      ? {
+          method: "POST",
+          headers: {
+            "X-MCP-Box": "dashboard",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }
+      : { cache: "no-store" },
+  );
+  if (response.status === 401) location.reload();
+  if (!response.ok) {
+    const code = (await response.json().catch(() => ({}))).error;
+    const message = {
+      duplicate:
+        "That name is in use. Remove the old invitation to revoke access and issue a new link.",
+      full: "This team is full.",
+      limited: "Invitation limit reached. Try again later.",
+    }[code];
+    if (path === "settings" || path === "features")
+      throw Error(
+        {
+          400: "Check the values. Reserved names, invalid variables and unsupported issuers cannot be saved.",
+          403: "Only the deployment owner can change these settings.",
+          409:
+            path === "features"
+              ? "Clear server and tool limits before hiding rate limits."
+              : "Settings changed or a restart is in progress. Refresh before trying again.",
+          413: "This file is too large.",
+          502: "Could not verify this issuer and its signing keys. Check the provider and URL.",
+        }[response.status] ||
+          "Could not save settings. Check the connection and try again.",
+      );
+    throw Error(message || "Request failed. Check the name and try again.");
+  }
+  return response.json();
+}
+let members = [],
+  teamVersion = 0;
+function memberList() {
+  const term = $("member-filter").value.trim().toLowerCase();
+  const rows = [{ label: "You", owner: true }, ...members];
+  $("member-count").textContent =
+    rows.filter((m) => m.active || m.owner).length +
+    " joined · " +
+    members.filter((m) => !m.active).length +
+    " invited";
+  $("members").replaceChildren();
+  for (const m of rows) {
+    const scope = $("member-scope").value;
+    if (
+      !m.label.toLowerCase().includes(term) ||
+      (scope && scope !== (m.owner || m.active ? "joined" : "invited"))
+    )
+      continue;
+    const row = node(
+      "li",
+      undefined,
+      m.owner ? "member-row owner" : "member-row",
+    );
+    const identity = node("div", undefined, "identity");
+    const initials = m.label
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((word) => Array.from(word)[0])
+      .join("")
+      .toUpperCase();
+    const avatar = node("span", initials, "avatar");
+    avatar.setAttribute("aria-hidden", "true");
+    identity.append(avatar, node("b", m.label));
+    row.append(
+      identity,
+      node("span", m.owner ? "Owner" : "Member", "member-role"),
+      node(
+        "span",
+        m.owner ? "—" : m.active ? "Accepted" : "Unclaimed",
+        m.owner ? "member-role" : "badge " + (m.active ? "ok" : "limited"),
+      ),
+    );
+    if (m.owner) row.append(node("span", "Full access", "member-role"));
+    else {
+      const remove = node(
+        "button",
+        m.active ? "Remove" : "Revoke link",
+        "revoke",
+      );
+      remove.setAttribute("aria-label", remove.textContent + " for " + m.label);
+      remove.onclick = async () => {
+        if (
+          !window.confirm(
+            "Revoke the invitation and all dashboard sessions for " +
+              m.label +
+              "?",
+          )
+        )
+          return;
+        remove.disabled = true;
+        try {
+          await teamRequest("team/remove", { label: m.label });
+          if (view !== "/team") return;
+          if (invited === m.label) clearInvite();
+          $("team-status").textContent = "Access revoked.";
+          members = members.filter((item) => item.label !== m.label);
+          memberList();
+          await showMembers();
+        } catch (error) {
+          $("team-status").textContent = error.message;
+          remove.disabled = false;
+        }
+      };
+      row.append(remove);
+    }
+    $("members").append(row);
+  }
+  $("member-status").textContent = $("members").children.length
+    ? ""
+    : "No matching members";
+}
+$("member-filter").oninput = $("member-scope").onchange = memberList;
+async function showMembers() {
+  const version = ++teamVersion;
+  $("member-status").textContent = "Loading members…";
+  $("reload").disabled = true;
+  try {
+    const result = await teamRequest("team");
+    if (version !== teamVersion) return;
+    members = result.members;
+    if (invited && !members.some((m) => m.label === invited && !m.active)) {
+      clearInvite();
+      $("team-status").textContent =
+        "The invitation has been claimed or removed.";
+    }
+    memberList();
+  } catch {
+    if (version === teamVersion)
+      $("member-status").textContent =
+        "Could not load members. Refresh to try again.";
+  } finally {
+    if (!pending && version === teamVersion) $("reload").disabled = false;
+  }
+}
+let invited;
+function clearInvite() {
+  invited = undefined;
+  $("invite-result").hidden = true;
+  $("invite-url").value = "";
+  $("copy-invite").textContent = "Copy link";
+}
+$("copy-invite").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("invite-url").value);
+    $("copy-invite").textContent = "Copied";
+  } catch {
+    $("invite-url").select();
+    $("team-status").textContent =
+      "Copy the selected link and share it privately.";
   }
 };
-$("tools-tab").onclick = () => {
-  activity = false;
-  renderTable();
+$("invite").onsubmit = async (event) => {
+  event.preventDefault();
+  const label = $("member-label").value.trim();
+  if (!label || label.includes("|")) {
+    $("team-status").textContent = "Enter a name without the | character.";
+    return;
+  }
+  const button = $("invite").querySelector("button");
+  button.disabled = true;
+  clearInvite();
+  $("team-status").textContent = "Creating invitation…";
+  try {
+    const result = await teamRequest("team/invite", { label });
+    if (view !== "/team") return;
+    $("member-scope").value = "";
+    $("member-filter").value = "";
+    invited = label;
+    $("invite").reset();
+    $("invite-url").value = result.url;
+    $("invite-result").hidden = false;
+    $("team-status").textContent =
+      "Copy this link now. It expires in 24 hours and cannot be shown again.";
+    await showMembers();
+  } catch (error) {
+    $("team-status").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 };
-$("activity-tab").onclick = () => {
-  activity = true;
-  renderTable();
-  drawChart();
+$("logout").onclick = async () => {
+  try {
+    await teamRequest("logout", {});
+    location.replace("/");
+  } catch {
+    notify("Could not sign out. Try again.");
+  }
 };
-$("filter").oninput = renderTable;
-window.addEventListener("resize", drawChart);
-update();
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) location.reload();
+});
+
+let settings,
+  loadingSettings = false,
+  saving = false,
+  statusTimer;
+const featureKeys = ["rateLimits", "activity", "toolControls"];
+const statuses = {
+  running: "Running",
+  starting: "Starting",
+  failed: "Startup failed",
+  "needs-configuration": "Setup required",
+  "discovery-failed": "Discovery failed",
+};
+function syncView() {
+  const state = data.status || "running";
+  $("settings").hidden = !settingsOpen;
+  $("team").hidden = view !== "/team";
+  $("client-prompt").hidden = state !== "running";
+  $("inventory").hidden = !overview();
+  $("server-limit").hidden = activity || !data.features.rateLimits;
+  document.querySelector(".traffic").hidden =
+    !overview() || !data.features.activity;
+  $("setup").hidden = state === "running" || view === "/team";
+  $("configure").hidden = settingsOpen || !data.isOwner;
+  $("setup-title").textContent =
+    state === "needs-configuration"
+      ? "Finish setting up this server"
+      : statuses[state];
+  $("setup-message").textContent =
+    {
+      "needs-configuration": data.isOwner
+        ? "Add the required variables to start the server and discover its tools."
+        : "Ask the deployment owner to supply the required variables.",
+      starting: "The dashboard will update when startup finishes.",
+      failed:
+        "The MCP endpoint is offline. Check the server log and environment variables.",
+      "discovery-failed":
+        "Check the runtime settings and refresh the tool list.",
+    }[state] || "";
+  clearTimeout(statusTimer);
+  if (view !== "/docs" && !saving && state === "starting")
+    statusTimer = setTimeout(() => update(), 1500);
+}
+
+function section(view) {
+  for (const button of $("sections").children) {
+    const active = button.dataset.view === view;
+    button.setAttribute("aria-pressed", String(active));
+    $(button.dataset.view).hidden = !active;
+  }
+  $("settings-message").textContent = "";
+}
+for (const button of $("sections").children)
+  button.onclick = () => section(button.dataset.view);
+
+function variable(key = "", value = "") {
+  const row = node("div", undefined, "variable");
+  const stored = settings.keys.includes(key);
+  const required = settings.required.includes(key);
+  const pending = settings.pending?.includes(key);
+  const label = node(key ? "label" : "input", key || undefined);
+  const field = node("input");
+  field.type = "password";
+  field.autocomplete = "new-password";
+  field.placeholder = stored ? "••••••••  ·  Saved" : "Enter value";
+  field.value = value;
+  if (key) {
+    row.dataset.key = key;
+    field.id = "value-" + key;
+    label.htmlFor = field.id;
+    field.setAttribute("aria-label", "Value for " + key);
+    if (required)
+      label.append(
+        node(
+          "small",
+          pending
+            ? "Restore or remove"
+            : settings.missing.includes(key)
+              ? "Required · Missing"
+              : "Required",
+        ),
+      );
+  } else {
+    label.placeholder = "VARIABLE_NAME";
+    label.setAttribute("aria-label", "Variable name");
+    label.maxLength = 128;
+    field.setAttribute("aria-label", "Variable value");
+  }
+  const remove = node("button", "Remove");
+  remove.type = "button";
+  remove.onclick = () => {
+    if (!stored && !required) return row.remove();
+    field.value = "";
+    if (!stored && !pending) return;
+    field.disabled = row.classList.toggle("removed");
+    remove.textContent = field.disabled ? "Undo" : "Remove";
+  };
+  if (settings.reserved.includes(key) || key.startsWith("MCP_BOX_")) {
+    field.disabled = true;
+    field.placeholder = "Managed at deployment";
+    remove.hidden = required;
+  } else remove.hidden = required && !stored && !pending;
+  row.append(label, field, remove);
+  $("variables").append(row);
+  return row;
+}
+function showSettings() {
+  $("variables").replaceChildren();
+  const keys = new Set([...settings.required, ...settings.keys]);
+  for (const key of keys) variable(key);
+  if (!keys.size) variable();
+  $("developer-key").hidden = !keys.has("UPSTASH_API_KEY");
+  for (const key of featureKeys) $(key).checked = data.features[key];
+  $("auth-current").textContent = data.serverAuth
+    ? "This server manages its own sign-in."
+    : data.oauth
+      ? "Protected by " +
+        (data.oauth.provider === "clerk" ? "Clerk" : "WorkOS") +
+        " at " +
+        data.oauth.issuer +
+        "."
+      : data.auth === "public"
+        ? "Anyone with the URL can call this MCP."
+        : "A private Box token is required.";
+  $("switch-auth").hidden = !settings.oauthUrl;
+  $("client-prompt").hidden = data.status !== "running";
+  $("provider").value = data.oauth?.provider || "";
+  $("issuer").value = data.oauth?.issuer || "";
+  $("organization").value = data.oauth?.organization || "";
+  $("resource").textContent = settings.oauthUrl || "";
+  showProvider();
+  $("log-command").textContent = "mcp-box logs " + data.name;
+  $("events").replaceChildren();
+  for (const entry of settings.events) {
+    const item = node("li");
+    item.append(node("time", time(entry.time)), node("span", entry.message));
+    $("events").append(item);
+  }
+}
+function showProvider() {
+  const provider = $("provider").value;
+  $("issuer-fields").hidden = !provider;
+  $("issuer").required = !!provider;
+  $("issuer").disabled = $("organization").disabled = !provider;
+  $("registration").textContent =
+    (provider === "clerk"
+      ? "Use your Clerk Frontend API URL."
+      : "Use your WorkOS AuthKit domain.") +
+    " You can also register after enabling OAuth with mcp-box register " +
+    data.name +
+    " on the deployment machine.";
+}
+$("provider").onchange = () => {
+  $("issuer").value = "";
+  $("organization").value = "";
+  showProvider();
+};
+function settingsMessage(message) {
+  $("settings-message").textContent = message;
+}
+async function openSettings() {
+  if (!data.isOwner || saving || settings || !settingsOpen || loadingSettings)
+    return;
+  loadingSettings = true;
+  section("environment");
+  $("settings").inert = true;
+  try {
+    settingsMessage("Loading settings…");
+    settings = await teamRequest("settings");
+    showSettings();
+    $("settings").inert = false;
+    settingsMessage("");
+  } catch (error) {
+    settingsMessage(error.message + " Use Refresh to retry.");
+  } finally {
+    loadingSettings = false;
+  }
+}
+$("configure").onclick = () => navigate("/settings");
+$("add-variable").onclick = () => variable().firstChild.focus();
+$("import").onclick = () => $("env-file").click();
+$("env-file").onchange = async () => {
+  const file = $("env-file").files[0];
+  $("env-file").value = "";
+  if (!file || !settings) return;
+  try {
+    if (file.size > 256 * 1024) throw Error();
+    const values = new Map();
+    for (const line of (await file.text()).split(/\r?\n/)) {
+      if (!line.trim() || line.trim().startsWith("#")) continue;
+      const match = line.match(
+        /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^#'"]*?))\s*(?:#.*)?$/,
+      );
+      if (!match || values.has(match[1])) throw Error();
+      const value = match[2] ?? match[3] ?? match[4];
+      if (!value) throw Error();
+      values.set(match[1], value);
+    }
+    const blocked = [...values.keys()].filter(
+      (key) => settings.reserved.includes(key) || key.startsWith("MCP_BOX_"),
+    );
+    for (const key of blocked) values.delete(key);
+    for (const [key, value] of values) {
+      const row = Array.from($("variables").children).find(
+        (r) => r.dataset.key === key,
+      );
+      if (!row) variable(key, value);
+      else {
+        if (row.classList.contains("removed")) row.lastChild.click();
+        row.querySelector("input[type=password]").value = value;
+      }
+    }
+    $("developer-key").hidden &&= !values.has("UPSTASH_API_KEY");
+    settingsMessage(
+      blocked.length
+        ? "Skipped reserved variables · " +
+            blocked.join(", ") +
+            ". Review remaining names before saving."
+        : "Review the imported names before saving. Remove any personal or deployment credentials.",
+    );
+  } catch {
+    settingsMessage(
+      "Use a file under 256 KiB with one unique, nonempty NAME=value per line.",
+    );
+  }
+};
+
+async function applySettings(patch, message) {
+  if (!settings || saving) return;
+  saving = true;
+  const panel = $("settings");
+  panel.inert = true;
+  settingsMessage("Saving…");
+  try {
+    if (patch.features) {
+      data = await teamRequest("features", patch.features);
+      render();
+    } else {
+      settings = await teamRequest("settings", {
+        revision: settings.revision,
+        ...patch,
+      });
+      showSettings();
+      data.status = "starting";
+      render();
+      settingsMessage("Restarting the server and checking its tools…");
+      for (let i = 0; i < 125 && settings.state === "starting"; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        settings = await teamRequest("settings");
+      }
+      await update();
+      showSettings();
+      if (settings.state !== "running" || data.discoveryFailure) {
+        settingsMessage(
+          data.discoveryFailure
+            ? "Tool discovery failed. Check the log and refresh."
+            : statuses[settings.state],
+        );
+        return;
+      }
+    }
+    settingsMessage("");
+    notify(message);
+  } catch (error) {
+    settingsMessage(error.message);
+  } finally {
+    panel.inert = false;
+    saving = false;
+    syncView();
+  }
+}
+$("environment").onsubmit = (event) => {
+  event.preventDefault();
+  const changes = Object.create(null);
+  for (const row of $("variables").children) {
+    const key = row.dataset.key || row.firstChild.value.trim();
+    const value = row.querySelector("input[type=password]").value;
+    const remove = row.classList.contains("removed");
+    if (!value && !remove && (!key || settings.keys.includes(key))) continue;
+    if (
+      !/^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/.test(key) ||
+      Object.hasOwn(changes, key) ||
+      (!remove && !value.trim())
+    )
+      return settingsMessage(
+        "Enter a unique variable name and a nonempty value for each row.",
+      );
+    if (
+      !remove &&
+      (settings.reserved.includes(key) || key.startsWith("MCP_BOX_"))
+    )
+      return settingsMessage(key + " is reserved. Remove it from this change.");
+    changes[key] = remove ? null : value;
+  }
+  if (!Object.keys(changes).length)
+    return settingsMessage(
+      "Enter a new value or remove a variable before saving.",
+    );
+  if (
+    "UPSTASH_API_KEY" in changes &&
+    changes.UPSTASH_API_KEY &&
+    !window.confirm(
+      "Use a dedicated Developer API key. All authorized MCP clients can use its permissions through enabled tools. Continue?",
+    )
+  )
+    return;
+  if (
+    settings.required.some(
+      (key) => !settings.pending?.includes(key) && changes[key] === null,
+    ) &&
+    !window.confirm(
+      "Removing a required variable will stop the server. Continue?",
+    )
+  )
+    return;
+  applySettings({ changes }, "Environment saved. Server restarted.");
+};
+$("features").onsubmit = (event) => {
+  event.preventDefault();
+  applySettings(
+    {
+      features: Object.fromEntries(
+        featureKeys.map((key) => [key, $(key).checked]),
+      ),
+    },
+    "Features updated",
+  );
+};
+$("access").onsubmit = (event) => {
+  event.preventDefault();
+  const provider = $("provider").value;
+  const issuer = $("issuer").value.trim().toLowerCase().replace(/\/$/, "");
+  const organization = $("organization").value.trim();
+  if (
+    !window.confirm(
+      "Change who can access enabled tools and restart this server? Check the MCP URL before reconnecting clients.",
+    )
+  )
+    return;
+  applySettings(
+    {
+      oauth: provider
+        ? { provider, issuer, ...(organization && { organization }) }
+        : null,
+    },
+    "MCP authentication updated",
+  );
+};
+$("restart").onclick = () => applySettings({}, "Server restarted");
+if (view === "/docs") loadDocs();
+else update();

@@ -28,7 +28,7 @@ ENDPOINTS = {
 }
 PLAIN = re.compile(r"/[a-zA-Z0-9._~-]+(?:/[a-zA-Z0-9._~-]+)*/?")
 RESERVED = re.compile(
-    r"/(?:mcp|admin|dashboard(?:[.]js|[.]css)?|api/(?:overview|refresh|policy))(?:/|$)"
+    r"/(?:mcp|admin|dashboard(?:[.]js|[.]css)?|api/(?:overview|refresh|policy|settings|features|team|verify|logout|docs))(?:/|$)"
 )
 TIMEOUT = ClientTimeout(total=8)
 
@@ -81,12 +81,29 @@ def issuer_paths(path):
         yield suffix + OPENID
 
 
+def route_cache(root: Path):
+    # The launcher changes into the active release's app directory. Keep
+    # each pin with its release, including while a rollback is possible.
+    release_root = root / "releases"
+    cwd = Path.cwd()
+    if cwd.is_relative_to(release_root):
+        parts = cwd.relative_to(release_root).parts
+        if (
+            len(parts) >= 2
+            and re.fullmatch("[0-9a-f]{32}", parts[0])
+            and parts[1] == "app"
+        ):
+            return release_root / parts[0] / "oauth-routes.json"
+    return root / "oauth-routes.json"
+
+
 class LoginRoutes:
     def __init__(self, client, plan, config, external):
         self.client = client
         self.upstream = f"http://127.0.0.1:{plan['port']}"
         self.origin = urlsplit(config["url"])
         self.mcp = plan["path"]
+        self.require_metadata = bool(plan.get("required"))
         self.external = external
         self.methods = {}
         self.metadata = set()
@@ -137,13 +154,28 @@ class LoginRoutes:
             allowed = self.origin._replace(path="", query="", fragment="").geturl()
             paths = [p for p in paths if hint[1] == allowed + p]
         _, document = await self.read_document(paths)
+        # A deferred deployment has no CLI waiting to verify the public
+        # discovery response. Check the resource boundary before opening it.
+        if self.require_metadata:
+            resource = document.get("resource")
+            prefix = local_path(resource, self.origin)
+            if (
+                not prefix
+                or not (self.mcp.rstrip("/") + "/").startswith(prefix.rstrip("/") + "/")
+                or any(part in (".", "..") for part in prefix.split("/"))
+            ):
+                raise ValueError("OAuth metadata must cover the public MCP URL")
         issuers = document.get("authorization_servers")
         if not isinstance(issuers, list) or not issuers:
+            if self.require_metadata:
+                raise ValueError("Missing OAuth authorization servers")
             # The CLI reports incompatible or missing resource metadata.
             return
         if not all(isinstance(issuer, str) for issuer in issuers):
             raise ValueError("Expected HTTPS OAuth issuers")
         for issuer in dict.fromkeys(issuers):
+            if self.require_metadata and urlsplit(issuer).query:
+                raise ValueError("Invalid OAuth issuer")
             path = local_path(issuer, self.origin)
             if path is None:
                 continue  # External identity providers are contacted directly by clients.

@@ -9,12 +9,18 @@ import { plan, configEntry, quote, safeEnv } from "../dist/plan.js";
 import { withTemp, archive } from "../dist/source.js";
 import { launchScript, buildScript } from "../dist/launcher.js";
 import { load, save, forget, discover } from "../dist/access.js";
-import { managed, resolveEndpoint } from "../dist/boxes.js";
+import {
+  managed,
+  resolveEndpoint,
+  checkDeploymentName,
+} from "../dist/boxes.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 function run(...args) {
   const env = {
     ...process.env,
+    MCP_BOX_HOME: join(import.meta.dirname, "fixtures", ".mcp-box"),
+    MCP_BOX_REDIS_DB: "",
     UPSTASH_BOX_API_KEY: "",
     MCP_BOX_TOKEN: "",
     UPSTASH_REDIS_REST_URL: "",
@@ -34,6 +40,18 @@ test("non-interactive usage and operational errors are machine-readable", () => 
   assert.equal(run("--help").status, 0);
 });
 
+test("dashboard is built in and obsolete sign-in flags are rejected", () => {
+  for (const args of [
+    ["deploy", "--dashboard", "--dry-run"],
+    ["dashboard", "demo", "--credentials"],
+  ]) {
+    const result = run(...args);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /unknown option/i);
+    assert.equal(result.stdout, "");
+  }
+});
+
 test("deploy help and missing credentials link to the relevant setup guide", () => {
   const box =
     "https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key";
@@ -43,19 +61,13 @@ test("deploy help and missing credentials link to the relevant setup guide", () 
   assert.ok(help.stdout.includes(box) && help.stdout.includes(redis));
 
   const server = ["--", "node", "example.js"];
-  const plain = run("deploy", "--dashboard", ...server);
+  const plain = run("deploy", ...server);
   assert.equal(plain.status, 1);
   assert.match(plain.stderr, /UPSTASH_BOX_API_KEY/);
   assert.ok(plain.stderr.includes(box));
   assert.ok(!plain.stderr.includes(redis));
 
-  const result = run(
-    "--json",
-    "deploy",
-    "--dashboard",
-    "--dashboard-redis",
-    ...server,
-  );
+  const result = run("--json", "deploy", "--dashboard-redis", ...server);
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   const { error } = JSON.parse(result.stderr);
@@ -86,7 +98,7 @@ test("deploy defaults to . only when no other input is selected", async () =>
           { cwd, encoding: "utf8", env: { PATH: process.env.PATH } },
         ),
       );
-    for (const flags of [[], ["--dashboard", "--start", "node index.js"]]) {
+    for (const flags of [[], ["--start", "node index.js"]]) {
       const implicit = preview(...flags);
       assert.equal(implicit.source, "local");
       assert.equal(implicit.fileCount, 2);
@@ -104,6 +116,47 @@ test("deploy defaults to . only when no other input is selected", async () =>
     assert.equal(empty.status, 1);
     assert.match(JSON.parse(empty.stderr).error, /Missing executable/);
   }));
+test("human help and previews are structured without dumping flags, arguments or nested JSON", () => {
+  const help = run("--help").stdout;
+  assert.match(help, /Deployment\n +run .*[\s\S]*Account\n/);
+  assert.match(help, /Manage deployments/);
+  assert.match(run("run", "--help").stdout, /--no-open/);
+  const r = run(
+    "deploy",
+    "--dry-run",
+    "--name",
+    "demo",
+    "--rate-limit",
+    "25",
+    "--disable-tool",
+    "refund",
+    "--",
+    "node",
+    "server.js",
+    "--key",
+    "runtime-only-key",
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Deployment preview[\s\S]*Name +demo/);
+  assert.match(r.stdout, /Rate limit +25 calls\/min/);
+  assert.match(r.stdout, /Disabled tools +refund/);
+  assert.match(r.stdout, /No resources created/);
+  assert.doesNotMatch(
+    r.stdout + r.stderr,
+    /\x1b|runtime-only-key|gatewayPort|\{"auth"/,
+  );
+});
+test("name collisions suggest an available name within the deployment limit", () => {
+  const existing = (name) => ({ name: "mcp-box-" + name });
+  const rows = ["team", "team-2", "team-3"].map(existing);
+  assert.throws(() => checkDeploymentName("team", rows), /--name team-4/);
+  checkDeploymentName("team-4", rows);
+  const long = "a".repeat(48);
+  assert.throws(
+    () => checkDeploymentName(long, [existing(long)]),
+    /--name a{46}-2 /,
+  );
+});
 test("dry-run separates server flags and requires no API key", () => {
   const x = run(
     "deploy",
@@ -232,6 +285,7 @@ test("stdio configuration and env-file are selected explicitly and kept out of p
     );
   }));
 test("refuse remote config, reserved credentials and unsafe shell environment names", () => {
+  assert.throws(() => safeEnv({ MCP_BOX_PRIVATE: "value" }), /reserved/);
   assert.throws(
     () =>
       configEntry(
@@ -242,6 +296,7 @@ test("refuse remote config, reserved credentials and unsafe shell environment na
   );
   for (const k of [
     "UPSTASH_BOX_API_KEY",
+    "UPSTASH_API_KEY",
     "MCP_BOX_TOKEN",
     "bad name",
     "X; touch",
@@ -265,13 +320,19 @@ test("safe archive contains executable files and skips symlinks, credentials and
   withTemp(async (tmp) => {
     const dir = join(tmp, "test app");
     await mkdir(join(dir, "sub"), { recursive: true });
+    await mkdir(join(dir, ".clerk"));
+    await mkdir(join(dir, "sub", ".workos"));
     for (const [f, body] of Object.entries({
+      ".clerk/config.json": "local provider data",
+      "sub/.workos/config.json": "local provider data",
       ".gitignore": "private/\nignored\n",
       "private.txt": "keep",
       "sub/.gitignore": "nested",
       "sub/nested": "skip",
       ".mcpboxignore": "secret.txt",
       ".env": "TOP_SECRET",
+      "runtime.env": "TOP_SECRET",
+      "claude_desktop_config.json": "TOP_SECRET",
       vars: "TOKEN=secret",
       ".npmrc": "no",
       id_rsa: "no",
@@ -350,11 +411,11 @@ test("Python scripts, manual overrides and paths with spaces", async () =>
     );
     assert.deepEqual(custom.launch, ["sh", "-c", "serve --local"]);
   }));
-test("init script defers host detection until each boot and preserves literal arguments", async () => {
+test("init script keeps the upstream private and preserves literal arguments", async () => {
   const arg = "value' $VAR $(echo bad)\n; cat";
   const p = await plan(undefined, ["npx", "-y", "@example/mcp", arg], {}, "");
   const s = launchScript(p, "abc.box.upstash.dev");
-  assert.ok(s.includes("$(hostname -i"));
+  assert.ok(s.includes("--host 127.0.0.1"));
   assert.ok(s.includes(quote(arg)));
   assert.ok(!s.includes("npm install"));
   assert.equal(
@@ -480,12 +541,27 @@ test("a failed build rolls back only the Box allocated by the current deployment
   const { Box } = await import("@upstash/box");
   const { deploy } = await import("../dist/boxes.js");
   const old = process.env.UPSTASH_BOX_API_KEY;
+  const oldRedis = [
+    process.env.UPSTASH_REDIS_REST_URL,
+    process.env.UPSTASH_REDIS_REST_TOKEN,
+  ];
+  process.env.UPSTASH_REDIS_REST_URL = "https://fixture.upstash.io";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test-redis";
   process.env.UPSTASH_BOX_API_KEY = "unit-test-only";
   t.after(() => {
+    ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"].forEach((key, i) => {
+      if (oldRedis[i] === undefined) delete process.env[key];
+      else process.env[key] = oldRedis[i];
+    });
     if (old === undefined) delete process.env.UPSTASH_BOX_API_KEY;
     else process.env.UPSTASH_BOX_API_KEY = old;
   });
   const removed = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://fixture.upstash.io");
+    const [command] = JSON.parse(options.body);
+    return Response.json({ result: command === "SET" ? "OK" : 0 });
+  });
   t.mock.method(Box, "list", async () => [
     {
       id: "other",
@@ -503,7 +579,10 @@ test("a failed build rolls back only the Box allocated by the current deployment
     const p = await plan(
       undefined,
       ["node", "cli.js"],
-      { name: "existing" },
+      {
+        name: "existing",
+        dashboardRedis: true,
+      },
       tmp,
     );
     await assert.rejects(
@@ -518,4 +597,17 @@ test("a failed build rolls back only the Box allocated by the current deployment
     );
     assert.deepEqual(removed, ["disposable"]);
   });
+});
+
+test("remote sources and non-terminal wizard calls fail without prompting", () => {
+  for (const source of [
+    "https://github.com/example/project",
+    "git@github.com:example/project.git",
+  ]) {
+    const result = run("--json", "deploy", source, "--dry-run");
+    assert.match(JSON.parse(result.stderr).error, /local directory/);
+  }
+  assert.equal(run("deploy", "--ref", "main", "--dry-run").status, 2);
+  const result = run("run", "--json");
+  assert.match(JSON.parse(result.stderr).error, /terminal/);
 });
