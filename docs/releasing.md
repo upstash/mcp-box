@@ -1,28 +1,35 @@
 # Releasing @upstash/mcp-box
 
-The release workflow targets the public `upstash/mcp-box` repository and the `@upstash/mcp-box` npm package. Review both names and the MIT license before the first release. Keep account credentials out of the repository.
+Pushing a Git tag matching `v*` starts **Publish to npm**. The workflow accepts stable versions such as `v0.2.0` and sets the package version from the tag. Pushing a branch or merging a pull request does not publish.
 
-## Prepare a release
+## Prepare the release
 
-1. Select a stable version. The release tag sets it: the workflow writes the tag's version into `package.json` and `package-lock.json` before building, so the version in the repository does not need to change. The CLI and MCP clients read the package version.
-2. Move the unreleased changes in [the changelog](../CHANGELOG.md) under the version and release date. Review the README links, skill and installed CLI help. Submit the changes through a reviewed pull request to `main`.
-3. On a clean checkout of the reviewed commit, run the checks below. Check npm audit findings and inspect the package file list. Use [the live suite](../CONTRIBUTING.md#optional-live-tests) when testing a deployment or gateway change.
-4. Create and push an annotated tag named `v` followed by the version, such as `v0.1.1`, on the reviewed commit. Pushing the tag publishes the release.
+1. Check `npm view @upstash/mcp-box versions --json` and choose an unused version. Move the unreleased notes in [the changelog](../CHANGELOG.md) under that version and its release date.
+2. Review the README, agent skill, CLI help and screenshots. Update [dashboard examples](../CONTRIBUTING.md#browser-checks) if the UI changed. Check that the release includes new source files, dashboard assets, Redis scripts and tests.
+3. Merge the reviewed changes to `main` and check CI on the exact commit. For deployment or gateway changes, review the [live tests](../CONTRIBUTING.md#optional-live-tests) and their resource requirements.
+4. Rehearse the release in a disposable, clean checkout of that commit. Substitute the proposed version below. The version command changes the two package manifests in this checkout only.
 
 ```sh
+version=0.2.0
 npm ci --ignore-scripts
+npm version "$version" --no-git-tag-version --allow-same-version
 npm run check
+npx playwright install chromium --only-shell
+npm run test:browser
 npm audit
-version=$(node -p "require('./package.json').version")
 archive="./upstash-mcp-box-$version.tgz"
 tar -tzf "$archive"
 npm publish "$archive" --access public --ignore-scripts --dry-run
 ```
 
-## Trusted publishing
+## Verify publishing access
 
-The npm package has a [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions with owner `upstash`, repository `mcp-box` and workflow `release.yml`. The workflow publishes with GitHub OIDC and needs no stored npm token. Only the publish job has `id-token: write`. Protect `main` and release tags in GitHub so that only maintainers can push a version tag.
+- The workflow requests npm provenance. Verify that `upstash/mcp-box` is public and the repository URL in `package.json` matches it. [npm’s provenance requirements](https://docs.npmjs.com/trusted-publishers/#automatic-provenance-generation) exclude private repositories.
+- In the npm settings for `@upstash/mcp-box`, verify the [GitHub Actions trusted publisher](https://docs.npmjs.com/trusted-publishers/) has owner `upstash`, repository `mcp-box`, workflow `release.yml` and permission to publish directly. The publish job uses OIDC without a stored npm token or a GitHub environment.
+- Protect `main` and version tags so only maintainers can trigger a release. Use the reviewed commit on `main`. A tag can also point to a commit on another branch.
 
-## Publish
+## Publish and verify
 
-Pushing a `v*` tag runs **Publish to npm**. The workflow accepts only stable `vX.Y.Z` tags, sets the package version from the tag, tests the archive and records its digest. The publish job verifies that digest and publishes the same archive with provenance. Verify the version and integrity with `npm view "@upstash/mcp-box@$version" version dist.integrity` and add the release notes to GitHub. If publication is interrupted, check the registry before retrying. Published versions cannot be reused.
+Create an annotated `vX.Y.Z` tag at the reviewed commit and push that specific tag. The workflow tests the package, records its digest and publishes the verified archive. Check the run in GitHub Actions, verify `npm view "@upstash/mcp-box@$version" version dist.integrity` and test `npx "@upstash/mcp-box@$version" --version`. Add the release notes to GitHub.
+
+If publication is interrupted, check the registry before retrying. A published version cannot be reused.

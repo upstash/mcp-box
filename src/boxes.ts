@@ -1,14 +1,26 @@
-import { Box, type BoxData } from "@upstash/box";
+import {
+  deploymentOwner,
+  lockDeployment,
+  reserveDatabase,
+  rollbackDatabase,
+  releaseDatabase,
+} from "./dashboard-login.js";
+import { z } from "zod";
+import { commitDeployment, newDeploymentId, type Restore } from "./recovery.js";
+import { providerSchema, registration } from "./provider.js";
+import type { BoxData } from "@upstash/box";
+import type { BoxHandle as Box } from "./control.js";
 import { randomBytes } from "node:crypto";
 import {
   matchesDashboard,
   provisionDashboard,
   installDashboard,
   checkDashboard,
-  redisConfig,
+  resolveRedis,
 } from "./dashboard.js";
-import { boxKeyGuide, clean, deploymentLog } from "./diagnostics.js";
-import { deploymentLogCommand } from "./logs.js";
+import { createBox, getBox, listBoxes } from "./control.js";
+import { clean, cleanLog, deploymentLog } from "./diagnostics.js";
+import { deploymentLogCommand, type Report } from "./logs.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { archive } from "./source.js";
@@ -53,16 +65,29 @@ export function info(r: BoxData) {
     computeUSD: r.total_compute_cost_usd,
   };
 }
-export async function list() {
-  if (!process.env.UPSTASH_BOX_API_KEY)
-    throw Error(
-      `Set UPSTASH_BOX_API_KEY in your local environment. Get a Box API key at ${boxKeyGuide}`,
-    );
-  return (await Box.list({ label: tag })).filter(managed);
+export async function list(auth?: Plan["upstashAuth"]) {
+  return (await listBoxes(tag, auth)).filter(managed);
 }
-export async function lookup(name: string) {
+export function availableName(name: string, names: ReadonlySet<string>) {
+  if (!names.has(name)) return name;
+  let index = 2;
+  let suggestion;
+  do {
+    const suffix = "-" + index++;
+    suggestion = name.slice(0, 48 - suffix.length).replace(/-+$/, "") + suffix;
+  } while (names.has(suggestion));
+  return suggestion;
+}
+export function checkDeploymentName(name: string, rows: BoxData[]) {
+  const suggestion = availableName(name, new Set(rows.map(nameOf)));
+  if (suggestion === name) return;
+  throw Error(
+    `Deployment "${name}" already exists. Use --name ${suggestion} to create a separate deployment. For a local project, use mcp-box redeploy ${name} to update it in place.`,
+  );
+}
+export async function lookup(name: string, auth?: Plan["upstashAuth"]) {
   validName(name);
-  const found = (await list()).filter((r) => nameOf(r) === name);
+  const found = (await list(auth)).filter((r) => nameOf(r) === name);
   if (found.length !== 1)
     throw Error(
       found.length
@@ -71,21 +96,17 @@ export async function lookup(name: string) {
     );
   return found[0];
 }
-export async function dashboardAccess(
-  row: BoxData,
-  box: Box,
-  credentials: boolean,
-) {
+export async function dashboardAccess(row: BoxData, box: Box) {
   const login = (await load(row.id))?.dashboard;
   if (!login)
     throw Error(
-      "No local dashboard login. Deploy with --dashboard and use the original MCP_BOX_HOME.",
+      "No local dashboard login. Use the original MCP_BOX_HOME for this deployment.",
     );
   if (!matchesDashboard((await box.listPublicURLs()).publicURLs, login))
     throw Error(
       "Dashboard URL or protection changed. Refusing to use saved credentials.",
     );
-  return credentials ? login : { url: login.url };
+  return { url: login.url };
 }
 export async function resolveEndpoint(
   row: BoxData,
@@ -107,44 +128,95 @@ export async function resolveEndpoint(
     );
   let path = local?.path ?? "/mcp";
   let serverAuth = local?.serverAuth;
+  let oauth = local?.oauth;
   let hasDashboard = !!local?.dashboard;
+  // A dashboard-managed provider has its own preview. Never forward the
+  // original Box token to that listener, even on a second computer.
+  let target = origin;
+  const alternate = local?.alternate;
+  const extraPort = previews.some((u) => u.port === 39783 || u.port === 39784);
   if (
-    !local &&
-    (!preview.bearer_token || row.labels?.includes("custom-path"))
+    alternate ||
+    (!local &&
+      (!preview.bearer_token ||
+        row.labels?.includes("custom-path") ||
+        extraPort))
   ) {
     const meta = JSON.parse(await box.files.read(state + "/deployment.json"));
-    if (typeof meta.path !== "string" || !/^\/(?!\/)[\w./~-]*$/.test(meta.path))
+    if (
+      typeof meta.path !== "string" ||
+      !/^\/(?!\/)[\w./~-]*$/.test(meta.path) ||
+      meta.path.includes("..") ||
+      (local && meta.path !== local.path)
+    )
       throw Error("Invalid remote MCP path");
     path = meta.path;
     serverAuth = meta.auth === "server";
     hasDashboard = !!meta.dashboard;
+    if (meta.auth === "oauth") {
+      oauth = providerSchema.parse(meta.oauth);
+      if (alternate || preview.bearer_token) {
+        const port = alternate?.port ?? meta.dashboard?.oauthPort;
+        const other = previews.find((u) => u.port === port);
+        if (
+          ![39783, 39784].includes(port) ||
+          !other ||
+          other.bearer_token ||
+          other.basic_auth ||
+          !other.url.startsWith("https://") ||
+          !preview.bearer_token ||
+          (alternate &&
+            (other.created_at !== alternate.createdAt ||
+              new URL(other.url).origin !== alternate.origin))
+        )
+          throw Error("OAuth URL changed. Check the Box before connecting.");
+        target = new URL(other.url).origin;
+      }
+    } else if (alternate && (meta.auth !== "bearer" || !preview.bearer_token))
+      throw Error("MCP protection changed. Check the Box before connecting.");
   }
-  const token = preview.bearer_token
-    ? process.env.MCP_BOX_TOKEN || local?.token
-    : undefined;
-  if (requireKey && preview.bearer_token && !token)
+  const token =
+    preview.bearer_token && !oauth
+      ? process.env.MCP_BOX_TOKEN || local?.token
+      : undefined;
+  if (requireKey && preview.bearer_token && !oauth && !token)
     throw Error(
       "No local token for this deployment. Set MCP_BOX_TOKEN to the original Box URL token.",
     );
+  const dashboardUrl =
+    local?.dashboard && matchesDashboard(previews, local.dashboard)
+      ? local.dashboard.url
+      : undefined;
   return {
-    url: origin + path,
-    dashboardUrl:
-      local?.dashboard && matchesDashboard(previews, local.dashboard)
-        ? local.dashboard.url
-        : undefined,
+    url: target + path,
+    dashboardUrl,
+    docsUrl: dashboardUrl ? dashboardUrl + "/docs" : undefined,
     token,
+    deploymentId: local?.dashboard?.deploymentId,
     source: local?.source,
-    commit: local?.commit,
     subdir: local?.subdir,
     hasDashboard,
-    auth: preview.bearer_token ? "bearer" : serverAuth ? "server" : "public",
+    auth:
+      preview.bearer_token && !oauth
+        ? "bearer"
+        : oauth
+          ? "oauth"
+          : serverAuth
+            ? "server"
+            : "public",
+    oauth,
   };
 }
-async function exec(box: Box, command: string, step: string) {
+async function exec(
+  box: Box,
+  command: string,
+  step: string,
+  env?: Plan["env"],
+) {
   const r = await box.exec.command(command);
   if (r.exitCode !== 0)
     throw Error(
-      `${step} failed (${r.exitCode}). ${(r.stderr || r.stdout).slice(-750)}`,
+      `${step} failed (${r.exitCode}). ${cleanLog(r.stderr || r.stdout || "", env).slice(-750)}`,
     );
   return r.stdout;
 }
@@ -170,6 +242,15 @@ sys.exit(1)`;
   if (r.exitCode !== 0) throw Error("Server failed to listen on port " + port);
 }
 
+export async function failureLog(box: Box, env: Plan["env"], token?: string) {
+  return bounded(
+    exec(box, deploymentLogCommand, "Reading deployment log"),
+    3000,
+  )
+    .then((raw) => deploymentLog(raw, env, token))
+    .catch(() => "");
+}
+
 // A slow log read must never stand in the way of rollback.
 async function bounded<T>(work: Promise<T>, ms: number) {
   let timer: NodeJS.Timeout | undefined;
@@ -187,32 +268,39 @@ async function bounded<T>(work: Promise<T>, ms: number) {
 
 // Box.create can fail while polling after the API has allocated a Box. Never
 // use the deployment name alone to reclaim it, even if it looked unused.
-async function findAttempt(name: string, attempt: string) {
+async function findAttempt(
+  name: string,
+  attempt: string,
+  auth: Plan["upstashAuth"],
+) {
   for (const ms of [0, 350, 1000, 2000]) {
     if (ms) await delay(ms);
-    const rows = await Box.list({ label: attempt }).catch(() => []);
+    const rows = await listBoxes(attempt, auth).catch(() => []);
     const matches = rows.filter(
       (row) =>
         managed(row) && nameOf(row) === name && row.labels?.includes(attempt),
     );
     if (matches.length > 1) throw Error("Ambiguous deployment attempt");
     if (matches.length === 1) {
-      const box = await Box.get(matches[0].id).catch(() => undefined);
+      const box = await getBox(matches[0].id, auth).catch(() => undefined);
       if (box && box.id === matches[0].id) return box;
     }
   }
 }
 
-export type Report = (message: string) => void;
 export async function deploy(
   plan: Plan,
   temp: string,
   report: Report,
   signal?: AbortSignal,
+  recovery?: Restore,
 ) {
   const p = plan.summary;
-  const redis = redisConfig(plan);
-  const publicPort = p.dashboard?.gatewayPort ?? p.port;
+  const deploymentId = recovery?.receipt.deploymentId ?? newDeploymentId();
+  const sessionId = randomBytes(16).toString("hex");
+  const pendingKeys = recovery?.pending ?? [];
+  const protectedPrimary = p.auth === "bearer" || plan.switchable;
+  const publicPort = p.dashboard.gatewayPort;
   signal?.throwIfAborted();
   const cancelled = new Promise<never>((_, reject) => {
     signal?.addEventListener("abort", () => reject(signal.reason), {
@@ -220,44 +308,83 @@ export async function deploy(
     });
   });
   const wait = <T>(work: Promise<T>) => Promise.race([work, cancelled]);
-  if ((await wait(list())).some((row) => nameOf(row) === p.name))
-    throw Error(
-      `Deployment "${p.name}" already exists. Choose a different --name.`,
-    );
+  // Validate explicit environment settings before making any API call.
+  const supplied =
+    p.dashboard.redisSource === "environment"
+      ? await resolveRedis(plan, report, signal)
+      : undefined;
+  report("Checking deployment name");
+  checkDeploymentName(p.name, await wait(list(plan.upstashAuth)));
+  const principal = await deploymentOwner(plan.upstashAuth);
   const tar = join(temp, "app.tar.gz");
-  if (plan.source) await archive(plan.source.root, plan.files, tar);
+  if (plan.source) {
+    report(
+      `Packing ${p.fileCount} local ${p.fileCount === 1 ? "file" : "files"}`,
+    );
+    await archive(plan.source.root, plan.files, tar);
+  }
   signal?.throwIfAborted();
+  report("Preparing the dashboard database", "Provision");
+  const redis = supplied ?? (await resolveRedis(plan, report, signal));
+  signal?.throwIfAborted();
+  const redisId =
+    "id" in redis && typeof redis.id === "string" ? redis.id : undefined;
   const attempt = "try-" + randomBytes(8).toString("hex");
   let allocated: Box | undefined;
   let token: string | undefined;
   let started = false;
-  report("Creating Box");
+  let removedRedis = false;
+  let lock: Awaited<ReturnType<typeof lockDeployment>> | undefined;
+  if (recovery) {
+    if (
+      redis.url !== recovery.receipt.redisUrl ||
+      redisId !== recovery.receipt.redisId
+    )
+      throw Error("The Redis database changed during restore.");
+    report("Locking the original deployment for restore");
+    lock = await lockDeployment(recovery.id, recovery.previous, {
+      redis,
+      principal,
+    });
+  } else {
+    report("Checking that the dedicated Redis database is empty");
+    await reserveDatabase(redis, attempt);
+  }
   try {
+    signal?.throwIfAborted();
+    report(`Creating Box for ${p.name}`);
     const box = await wait(
-      Box.create({
-        name: prefix + p.name,
-        size: p.size,
-        keepAlive: p.keepAlive,
-        browser: p.browser,
-        runtime: p.runtime,
-        labels: [
-          tag,
-          "mcp-v1",
-          "port-" + publicPort,
-          // Custom paths always imply HTTP. Stay within the five-label limit.
-          p.path === "/mcp" ? p.transport : "custom-path",
-          attempt,
-        ],
-        timeout: 600000,
-      }),
+      createBox(
+        {
+          name: prefix + p.name,
+          size: p.size,
+          attachHeaders: redis.attachHeaders,
+          keepAlive: p.keepAlive,
+          browser: p.browser,
+          runtime: p.runtime,
+          labels: [
+            tag,
+            "mcp-v1",
+            "port-" + publicPort,
+            // Custom paths always imply HTTP. Stay within the five-label limit.
+            p.path === "/mcp" ? p.transport : "custom-path",
+            attempt,
+          ],
+          timeout: 600000,
+        },
+        signal,
+        plan.upstashAuth,
+      ),
     );
     allocated = box;
-    report("Preparing " + box.id);
+    report("Preparing workspace on " + box.id, "Build");
     await wait(exec(box, setupDir, "Creating workspace"));
     if (plan.source) {
+      report("Uploading project files");
       await wait(
         box.files.upload([{ path: tar, destination: state + "/source.tgz" }]),
       );
+      report("Unpacking project files");
       await wait(
         exec(
           box,
@@ -268,129 +395,346 @@ export async function deploy(
     }
     const write = (name: string, content: string) =>
       wait(box.files.write({ path: state + "/" + name, content }));
-    await write("deployment.json", JSON.stringify(p));
+    const oauthPort = plan.switchable
+      ? p.port === 39783
+        ? 39784
+        : 39783
+      : undefined;
+    const runtimePlan = {
+      name: p.name,
+      required: plan.required,
+      pending: pendingKeys,
+      runtime: p.runtime,
+      transport: p.transport,
+      port: p.port,
+      path: p.path,
+      auth: p.auth,
+      oauth: p.oauth,
+      dashboard: {
+        features: p.dashboard.features,
+        oauthPort,
+        gatewayPort: p.dashboard.gatewayPort,
+        adminPort: p.dashboard.adminPort,
+        allowRoutes: p.dashboard.allowRoutes,
+      },
+    };
+
     await write("build.sh", buildScript(plan));
-    report("Installing dependencies and building server");
+    report("Installing the MCP gateway");
     await wait(exec(box, setup(plan), "Installing gateway"));
-    await wait(exec(box, `sh ${state}/build.sh`, "Building server"));
+    report(
+      p.packageManager
+        ? `Installing dependencies and building with ${p.packageManager}`
+        : plan.build
+          ? "Running the server build"
+          : "Preparing the server command",
+    );
+    await wait(exec(box, `sh ${state}/build.sh`, "Building server", plan.env));
+    report("Configuring the MCP endpoint", "Configure");
     const preview = await wait(
       box.getPublicURL(
         publicPort,
-        p.auth === "bearer" ? { bearerToken: true } : {},
+        protectedPrimary ? { bearerToken: true } : {},
       ),
     );
     token = preview.token;
-    if (p.auth === "bearer" && !preview.token)
+    if (protectedPrimary && !preview.token)
       throw Error("Box did not issue an access token");
+    if (p.oauth && !plan.switchable && preview.token)
+      throw Error("Gateway OAuth requires an MCP URL without a Box token.");
     const origin = new URL(preview.url).origin;
     const endpoint: Endpoint = { url: origin + p.path, token: preview.token };
     const previewInfo = (await wait(box.listPublicURLs())).publicURLs.find(
       (u) => u.port === publicPort,
     );
-    if (
-      !previewInfo ||
-      Boolean(previewInfo.bearer_token) !== (p.auth === "bearer")
-    )
+    if (!previewInfo || Boolean(previewInfo.bearer_token) !== protectedPrimary)
       throw Error("Could not verify public URL protection");
-    const dashboard = p.dashboard
-      ? await wait(provisionDashboard(box, p.dashboard.adminPort))
-      : undefined;
-    if (dashboard) {
-      await wait(
-        installDashboard(write, {
-          id: box.id,
-          url: endpoint.url,
-          admin: dashboard.url,
-          redis,
-        }),
-      );
-      await wait(
-        exec(
-          box,
-          `chmod 600 ${state}/dashboard.json`,
-          "Protecting dashboard config",
-        ),
-      );
-      if (redis)
-        await wait(
-          exec(
-            box,
-            `${state}/admin/bin/python -I ${state}/gateway.py --check-redis`,
-            "Checking dashboard Redis",
-          ),
-        );
+    // A Box bearer URL consumes the Authorization header. Reserve a separate
+    // origin for optional provider JWTs. It has no active routes until opt-in.
+    let alternate;
+    if (oauthPort) {
+      const port = oauthPort;
+      const other = await wait(provisionDashboard(box, port));
+      if (other.url === origin) throw Error("Expected a separate OAuth URL");
+      alternate = { port, origin: other.url, createdAt: other.createdAt };
     }
-    const dashboardUrl = dashboard?.url;
+    if (alternate && p.oauth) {
+      endpoint.url = alternate.origin + p.path;
+      endpoint.token = undefined;
+    }
+    report("Setting up dashboard and docs sign-in");
+    const dashboard = {
+      ...(await wait(provisionDashboard(box, p.dashboard.adminPort))),
+      name: p.name,
+      deploymentId,
+      sessionId,
+      upstashAuth: plan.upstashAuth,
+      redisUrl: redis.url,
+      redisId,
+    };
+    await wait(
+      installDashboard(write, {
+        id: box.id,
+        deploymentId,
+        sessionId,
+        url: origin + p.path,
+        admin: dashboard.url,
+        alternate,
+        redis: { url: redis.url },
+      }),
+    );
+    await wait(
+      exec(
+        box,
+        `chmod 600 ${state}/dashboard.json`,
+        "Protecting dashboard config",
+      ),
+    );
+    // Only the one-time Redis initialization needs the starting policy.
+    await write(
+      "deployment.json",
+      JSON.stringify({
+        ...runtimePlan,
+        dashboard: {
+          ...runtimePlan.dashboard,
+          disabled: p.dashboard.disabled,
+          rateLimit: p.dashboard.rateLimit,
+        },
+      }),
+    );
+    const dashboardUrl = dashboard.url;
+    const docsUrl = dashboardUrl + "/docs";
     const credentials = {
       dashboard,
       origin,
+      alternate,
       path: p.path,
       token: preview.token,
+      ...(p.auth === "server" && { serverAuth: true }),
+      oauth: plan.switchable ? undefined : p.oauth,
       createdAt: previewInfo.created_at,
       source: p.source,
-      commit: p.commit,
       subdir: p.subdir,
+      excludedEnv: plan.excludedEnv,
+      excludedFiles: plan.excludedFiles,
     };
+    report("Configuring startup and wake");
     await save(box.id, credentials);
     signal?.throwIfAborted();
-    const env = { ...plan.env, MCP_BOX_ORIGIN: origin };
-    await write(
-      "env.sh",
-      Object.entries(env)
-        .map(([k, v]) => `export ${k}=${quote(v)}`)
-        .join("\n") + "\n",
-    );
+    await write("environment.json", JSON.stringify(plan.env));
     await write("start.sh", launchScript(plan, new URL(origin).hostname));
     await wait(
       exec(
         box,
-        `chmod 600 ${state}/env.sh ${state}/start.sh ${state}/build.sh`,
+        `chmod 600 ${state}/environment.json ${state}/start.sh ${state}/build.sh`,
         "Protecting config",
       ),
     );
     await wait(box.setInitCommand(initCommand));
-    report("Starting server and checking MCP endpoint");
+    const missing = [...plan.required, ...pendingKeys].filter(
+      (k) => !Object.hasOwn(plan.env, k) || !plan.env[k].trim(),
+    );
+    const deferred = missing.length > 0;
+    report(
+      deferred
+        ? "Starting dashboard for configuration"
+        : "Starting the MCP server and gateway",
+      "Start",
+    );
     started = true;
     await wait(exec(box, start, "Starting server"));
     await wait(waitForPort(box, publicPort));
-    if (dashboard) await wait(checkDashboard(dashboard));
+    report("Verifying dashboard and docs sign-in", "Verify");
+    await wait(checkDashboard(dashboard));
+    if (alternate && !p.oauth) {
+      const dormant = await wait(
+        anonymousStatus(alternate.origin + p.path, true),
+      );
+      if (dormant.status !== 404)
+        throw Error("Unexpected response on the inactive OAuth URL.");
+    }
+    let detectedOAuth = false;
     if (preview.token) {
-      const check = await wait(anonymousStatus(endpoint.url, true));
+      report("Verifying MCP access protection");
+      const check = await wait(anonymousStatus(origin + p.path, true));
       if (check.status !== 401)
         throw Error(
           "Missing bearer challenge. Refusing to expose an unprotected URL.",
         );
-    } else if (p.transport === "http") {
+    }
+    if (!endpoint.token && deferred) {
+      const probe = await wait(anonymousStatus(endpoint.url));
+      if (probe.status !== 503)
+        throw Error("The pending MCP endpoint did not reject requests.");
+    } else if (!endpoint.token && (p.oauth || p.transport === "http")) {
+      report("Checking MCP authentication");
       const probe = await wait(anonymousStatus(endpoint.url));
       if (probe.oauth) {
-        if (dashboard) await wait(verifyDashboardOAuth(endpoint.url, probe));
-        // Preserve the detected mode for another machine and the next boot.
-        if (p.auth === "public")
-          await write(
-            "deployment.json",
-            JSON.stringify({ ...p, auth: "server" }),
-          );
-        await save(box.id, { ...credentials, serverAuth: true });
-        return {
-          name: p.name,
-          id: box.id,
-          url: endpoint.url,
-          dashboardUrl,
-          auth: "server",
-          status: "needs-authentication",
-        };
-      }
-      if (p.auth === "server")
+        report("Verifying OAuth discovery");
+        await wait(verifyDashboardOAuth(endpoint.url, probe, p.oauth));
+        detectedOAuth = true;
+      } else if (p.oauth)
+        throw Error(
+          "Missing OAuth challenge from the gateway. Refusing to expose the MCP server.",
+        );
+      else if (p.auth === "server")
         throw Error(
           "--server-auth expected a 401 Bearer challenge from the MCP server. Check server authentication before deploying.",
         );
     }
-    const result = await wait(discover(endpoint));
-    return {
+    // Anonymous initialization and metadata work before policy creation.
+    // Tool listing and calls fail closed until Redis has the initial policy.
+    // A rejected issuer or origin should leave the dedicated database empty.
+    if (lock) await lock.check();
+    report(
+      recovery
+        ? "Checking existing dashboard policies"
+        : "Checking Redis access and saving dashboard policies",
+    );
+    await wait(
+      exec(
+        box,
+        `${state}/admin/bin/python -I ${state}/gateway.py ${recovery ? "--check-restore" : "--check-redis"}`,
+        "Checking dashboard Redis",
+      ),
+    );
+    await write("deployment.json", JSON.stringify(runtimePlan));
+    // Bind the new URLs only after every access and discovery check passed.
+    // Do not race this final commit against cancellation.
+    async function finish<T extends { auth: string }>(result: T) {
+      signal?.throwIfAborted();
+      report(
+        recovery
+          ? "Activating the replacement Box"
+          : "Saving recovery settings",
+      );
+      await commitDeployment(
+        redis,
+        plan,
+        result.auth,
+        box.id,
+        dashboard,
+        principal,
+        recovery,
+        lock?.lease,
+      );
+      // A local cleanup failure cannot roll back an already committed handoff.
+      if (recovery && recovery.id !== box.id) {
+        try {
+          const old = (await load(recovery.id))?.dashboard;
+          if (old?.deploymentId === deploymentId) await forget(recovery.id);
+        } catch {
+          report(
+            "Restored. Could not remove the retired local record for " +
+              recovery.id,
+            "notice",
+          );
+        }
+      }
+      return {
+        ...result,
+        deploymentId,
+        ...(recovery ? { restored: true, previousBoxId: recovery.id } : {}),
+      };
+    }
+    const pending = () => ({
       name: p.name,
       id: box.id,
       url: endpoint.url,
       dashboardUrl,
+      docsUrl,
+      redisId,
+      auth: p.auth,
+      status: "needs-configuration" as const,
+      missing,
+      ...(recovery &&
+        p.oauth && {
+          setup: [
+            `After saving settings, run mcp-box register ${p.name} for the new OAuth URL.`,
+          ],
+        }),
+    });
+    if (deferred) return await finish(pending());
+    if (detectedOAuth) {
+      if (p.oauth) {
+        report(
+          "Checking provider signing keys and discovering tools inside the Box",
+        );
+        const checked = await wait(
+          exec(
+            box,
+            `${state}/admin/bin/python -I ${state}/gateway.py --check-mcp`,
+            "Checking OAuth and the private MCP server",
+          ),
+        );
+        const capabilities = z
+          .object({
+            tools: z.number().int().nonnegative(),
+            clientRegistration: z.boolean(),
+          })
+          .parse(JSON.parse(checked));
+        return await finish({
+          name: p.name,
+          id: box.id,
+          url: endpoint.url,
+          dashboardUrl,
+          docsUrl,
+          redisId,
+          auth: "oauth",
+          oauth: p.oauth,
+          setup: registration(p.oauth, endpoint.url),
+          tools: capabilities.tools,
+          ...(p.oauth.provider === "workos" && {
+            clientRegistration: capabilities.clientRegistration,
+          }),
+          status: "needs-authentication",
+        });
+      }
+      // Preserve the detected mode for another machine and the next boot.
+      if (p.auth === "public")
+        await write(
+          "deployment.json",
+          JSON.stringify({ ...runtimePlan, auth: "server" }),
+        );
+      await save(box.id, { ...credentials, serverAuth: true });
+      return await finish({
+        name: p.name,
+        id: box.id,
+        url: endpoint.url,
+        dashboardUrl,
+        docsUrl,
+        redisId,
+        auth: "server",
+        status: "needs-authentication",
+      });
+    }
+    report("Connecting to the MCP server and discovering tools");
+    let result;
+    try {
+      result = await wait(discover(endpoint));
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!plan.switchable) throw error;
+      report(
+        "MCP discovery failed. Check Settings and logs in the dashboard.",
+        "notice",
+      );
+      await wait(
+        exec(
+          box,
+          `touch ${state}/discovery-failed`,
+          "Marking incomplete setup",
+        ),
+      );
+      return await finish(pending());
+    }
+    return await finish({
+      name: p.name,
+      id: box.id,
+      url: endpoint.url,
+      dashboardUrl,
+      docsUrl,
+      redisId,
       auth: p.auth,
       status: "connected",
       tools: result.tools.length,
@@ -402,7 +746,7 @@ export async function deploy(
             typeof value === "string" ? clean(value, plan.env, token) : value,
           ),
         ),
-    };
+    });
   } catch (error) {
     let message = clean(
       error instanceof Error ? error.message : String(error),
@@ -410,30 +754,65 @@ export async function deploy(
       token,
     );
     if (allocated && started && !signal?.aborted) {
-      message += await bounded(
-        exec(allocated, deploymentLogCommand, "Reading deployment log"),
-        3000,
-      )
-        .then((raw) => deploymentLog(raw, plan.env, token))
-        .catch(() => "");
+      report("Deployment failed. Collecting server logs", "Cleanup");
+      message += await failureLog(allocated, plan.env, token);
     }
     if (!allocated) {
-      allocated = await bounded(findAttempt(p.name, attempt), 7000).catch(
-        () => undefined,
-      );
+      report("Checking for a partially created Box", "Cleanup");
+      allocated = await bounded(
+        findAttempt(p.name, attempt, plan.upstashAuth),
+        7000,
+      ).catch(() => undefined);
     }
     if (!allocated) {
       message += `\nCould not confirm cleanup. Check the Box console for ${prefix}${p.name} with label ${attempt}.`;
     } else {
-      report("Deploy failed. Cleaning up " + allocated.id);
+      report("Cleaning up " + allocated.id, "Cleanup");
+      let removedBox = false;
       try {
         await bounded(allocated.delete(), 10000);
+        removedBox = true;
         await forget(allocated.id);
+        report("Removed Box " + allocated.id, "notice");
       } catch {
         message += `\nCleanup failed for ${allocated.id}. Check the Box console.`;
       }
+      if (removedBox && !recovery) {
+        report("Cleaning up uncommitted dashboard data", "Cleanup");
+        try {
+          removedRedis = await rollbackDatabase(
+            redis,
+            attempt,
+            deploymentId,
+            sessionId,
+            p.dashboard.redisSource === "create" ? redisId : undefined,
+          );
+          if (removedRedis) report("Removed Redis " + redisId, "notice");
+        } catch {
+          message +=
+            "\nCould not verify Redis cleanup. Check the dedicated database before retrying.";
+        }
+      }
     }
+    if (!removedRedis && p.dashboard.redisSource === "create" && redisId)
+      message +=
+        "\nRedis " +
+        redisId +
+        " may remain in your account. Check the Upstash Console. Reuse only an empty database with --redis-db " +
+        redisId +
+        ".";
     throw Error(message);
+  } finally {
+    // A committed deployment owns non-expiring state. A failed reservation
+    // also expires independently if this process is interrupted.
+    if (lock)
+      await lock
+        .release()
+        .catch(() =>
+          report("The restore lock will expire automatically.", "notice"),
+        );
+    else if (!removedRedis)
+      await releaseDatabase(redis, attempt).catch(() => {});
   }
 }
 
@@ -445,26 +824,28 @@ export async function check(
 ) {
   if (sleep) {
     if (row.keep_alive) throw Error("Cannot pause a keep-alive Box");
-    if (row.status !== "paused") await box.pause();
+    // Resolving the endpoint can wake a paused Box by reading deployment.json.
+    if ((await box.getStatus()).status !== "paused") await box.pause();
     for (let i = 0; i < 30; i++) {
       if ((await box.getStatus()).status === "paused") break;
       if (i === 29) throw Error("Box did not pause");
       await delay(500);
     }
   }
-  if (endpoint.auth === "server") {
+  if (endpoint.auth === "server" || endpoint.auth === "oauth") {
     const probe = await anonymousStatus(endpoint.url);
     if (!probe.oauth)
       throw Error(
         "Expected a 401 Bearer challenge. Check the server's authentication configuration.",
       );
-    if (endpoint.hasDashboard || endpoint.dashboardUrl)
-      await verifyDashboardOAuth(endpoint.url, probe);
+    if (endpoint.oauth || endpoint.hasDashboard || endpoint.dashboardUrl)
+      await verifyDashboardOAuth(endpoint.url, probe, endpoint.oauth);
     return {
       name: nameOf(row),
       sleep,
       status: "needs-authentication",
-      auth: "server",
+      auth: endpoint.auth,
+      oauth: endpoint.oauth,
     };
   }
   const result = await discover(endpoint);

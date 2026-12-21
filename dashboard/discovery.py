@@ -7,10 +7,13 @@ import secrets
 import time
 from collections import OrderedDict
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+
+OAUTH_IDENTITY = web.RequestKey("oauth_identity", str)
 
 MAX_MESSAGE = 16 * 1024 * 1024
 MAX_PAGES = 1000
+MAX_DESCRIPTION = 500
 
 
 def valid_name(value):
@@ -30,6 +33,7 @@ class Scan:
     def __init__(self, scope, revision):
         self.scope, self.revision = scope, revision
         self.tools = {}
+        self.inputs = {}
         self.cursors = set()
         self.size = 0
 
@@ -44,7 +48,33 @@ class Scan:
             description = tool.get("description", "")
             if not isinstance(description, str):
                 raise TypeError("Invalid description")
-            self.tools[name] = description[:500]
+            # Keep only the public shape of inputs. Defaults,
+            # examples and tool call arguments do not belong in the docs.
+            fields = []
+            schema = tool.get("inputSchema")
+            if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                required = schema.get("required", [])
+                required = (
+                    {v for v in required if isinstance(v, str)}
+                    if isinstance(required, list)
+                    else set()
+                )
+                for key, spec in schema["properties"].items():
+                    if not isinstance(key, str):
+                        continue
+                    kind = spec.get("type") if isinstance(spec, dict) else None
+                    fields.append(
+                        {
+                            "name": key,
+                            "type": kind if isinstance(kind, str) else "any",
+                            "required": key in required,
+                        }
+                    )
+                    self.size += len(key) + len(fields[-1]["type"]) + 128
+                    if self.size > MAX_MESSAGE:
+                        raise ValueError("Tool inventory too large")
+            self.inputs[name] = fields
+            self.tools[name] = description[:MAX_DESCRIPTION]
             self.size += 128 + len(name) + len(self.tools[name])
         cursor = result.get("nextCursor")
         if cursor is not None:
@@ -61,6 +91,61 @@ class Scan:
             raise ValueError("Tool inventory too large")
         return cursor
 
+    def catalog(self, seen):
+        # Only persist the fields shown in the dashboard and docs. In particular,
+        # never include the scope, cursors, raw schemas or MCP credentials.
+        return {
+            "version": 2,
+            "seen": seen,
+            "tools": [
+                [name, description, self.inputs[name]]
+                for name, description in self.tools.items()
+            ],
+        }
+
+
+def read_catalog(value):
+    """Validate an entire saved list before applying any of it to the dashboard."""
+    legacy = isinstance(value, list)
+    if legacy:
+        seen, names = value
+        if not isinstance(names, list):
+            raise ValueError("Invalid tool names")
+        tools = [[name, "", []] for name in names]
+    elif isinstance(value, dict) and value.get("version") == 2:
+        seen, tools = value["seen"], value["tools"]
+    else:
+        raise ValueError("Unknown catalog format")
+    if type(seen) is not int or not 0 <= seen < 2**63 or not isinstance(tools, list):
+        raise ValueError("Invalid catalog")
+    rows = {}
+    for tool in tools:
+        if not isinstance(tool, list) or len(tool) != 3:
+            raise ValueError("Invalid catalog entry")
+        name, description, inputs = tool
+        if (
+            not valid_name(name)
+            or name in rows
+            or not isinstance(description, str)
+            or len(description) > MAX_DESCRIPTION
+            or not isinstance(inputs, list)
+        ):
+            raise ValueError("Invalid catalog entry")
+        # SQLite requires UTF-8 text. Reject malformed strings before the policy transaction.
+        name.encode("utf-8")
+        description.encode("utf-8")
+        for field in inputs:
+            if (
+                not isinstance(field, dict)
+                or field.keys() != {"name", "type", "required"}
+                or not isinstance(field["name"], str)
+                or not isinstance(field["type"], str)
+                or type(field["required"]) is not bool
+            ):
+                raise ValueError("Invalid catalog input")
+        rows[name] = (name, description, seen, json.dumps(inputs))
+    return seen, rows, legacy
+
 
 class Tracker:
     def __init__(self, store, box_auth):
@@ -72,7 +157,7 @@ class Tracker:
 
     def owner(self, request, session=None):
         # Box's own preview token is common to all callers. Never retain header values.
-        identity = fingerprint(
+        identity = request.get(OAUTH_IDENTITY) or fingerprint(
             None if self.box_auth else request.headers.get("Authorization"),
             request.headers.get("Cookie"),
             request.rel_url.raw_query_string,

@@ -1,7 +1,14 @@
 import { execFile } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  lstat,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -9,6 +16,8 @@ import { createGzip } from "node:zlib";
 import ignore from "ignore";
 import { pack } from "tar-stream";
 
+export const credentialDirectory = () =>
+  resolve(process.env.MCP_BOX_HOME || join(homedir(), ".mcp-box"));
 export async function optionalFile(file: string) {
   try {
     const info = await lstat(file);
@@ -29,58 +38,23 @@ export interface Source {
   dir: string;
   subdir: string;
   name: string;
-  github?: string;
-  commit?: string;
 }
 
 const git = promisify(execFile);
-export async function checkout(
+export async function localSource(
   source: string,
-  temp: string,
   subdir = ".",
-  ref?: string,
 ): Promise<Source> {
-  const remote = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/?$/.exec(source);
-  let root = resolve(source),
-    commit: string | undefined;
-  if (remote) {
-    root = join(temp, "checkout");
-    await mkdir(root);
-    const options = {
-      cwd: root,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-        GCM_INTERACTIVE: "never",
-      },
-    };
-    const run = (...args: string[]) =>
-      git("git", ["-c", "core.hooksPath=/dev/null", ...args], options);
-    if (ref && !/^[\w][\w./-]*$/.test(ref)) throw Error("Invalid Git ref");
-    try {
-      await run("init", "--quiet");
-      await run(
-        "fetch",
-        "--quiet",
-        "--depth=1",
-        "--no-tags",
-        source,
-        ref || "HEAD",
-      );
-      await run("checkout", "--quiet", "--detach", "FETCH_HEAD");
-      commit = (await run("rev-parse", "HEAD")).stdout.trim();
-    } catch {
-      throw Error(
-        "Git checkout failed. Check the GitHub URL, --ref, local Git installation and non-interactive credentials.",
-      );
-    }
-  } else {
-    if (ref) throw Error("--ref requires a GitHub URL");
-    if (source.includes("://"))
-      throw Error("Expected a GitHub repository URL or a local directory");
-    if (!(await lstat(root)).isDirectory())
-      throw Error("Source must be a directory");
-  }
+  if (
+    source.includes("://") ||
+    /^(?:git@|github:|git\+|ssh:|file:)/i.test(source)
+  )
+    throw Error(
+      "Expected a local directory. Clone the repository locally and deploy its directory.",
+    );
+  const root = resolve(source);
+  if (!(await lstat(root)).isDirectory())
+    throw Error("Source must be a local directory");
   const dir = resolve(root, subdir);
   if (dir !== root && !dir.startsWith(root + sep))
     throw Error("--subdir must stay within the source");
@@ -95,9 +69,7 @@ export async function checkout(
     root,
     dir,
     subdir: rel.split(sep).join("/") || ".",
-    name: remote ? basename(remote[1], ".git") : basename(root),
-    github: remote ? source : undefined,
-    commit,
+    name: basename(root),
   };
 }
 
@@ -164,11 +136,27 @@ async function gitSelection(root: string, warnings: string[]) {
 
 // Use package sources, never the developer's Git credentials or installed dependencies.
 const excluded =
-  /^(?:\.git|node_modules|__pycache__|\.venv|\.ssh|\.aws|\.gnupg|\.npmrc|\.pypirc|\.netrc|\.?mcp\.json|\.claude(?:\.json)?|\.mcp-box|\.env(?:\..*)?|\.DS_Store|id_rsa|id_ed25519|.*\.(?:pem|p12|key|pfx))$/i;
+  /^(?:\.git|node_modules|__pycache__|\.venv|\.ssh|\.aws|\.gnupg|\.npmrc|\.pypirc|\.netrc|\.?mcp\.json|claude_desktop_config\.json|\.upstash-login\.json(?:\..*)?|\.claude(?:\.json)?|\.clerk|\.workos|\.mcp-box|.*\.env(?:\..*)?|\.DS_Store|id_rsa|id_ed25519|.*\.(?:pem|p12|key|pfx))$/i;
 export async function sourceFiles(src: Source, skip: string[]) {
   const root = src.root;
+  const physicalRoot = await realpath(root);
+  // The login may be created after the initial dry run. Also exclude it when
+  // the project and the credential directory use different aliases of /tmp.
+  const creds = await realpath(credentialDirectory()).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return credentialDirectory();
+    },
+  );
+  if (physicalRoot === creds || physicalRoot.startsWith(creds + sep))
+    throw Error("Cannot deploy the CLI credential directory");
+  skip = [
+    ...skip,
+    resolve(root, relative(physicalRoot, creds)),
+    credentialDirectory(),
+  ];
   const warnings: string[] = [];
-  const selected = src.github ? undefined : await gitSelection(root, warnings);
+  const selected = await gitSelection(root, warnings);
   const rules = ignore().add(
     (await optionalFile(join(root, ".mcpboxignore"))) ?? "",
   );
@@ -176,9 +164,9 @@ export async function sourceFiles(src: Source, skip: string[]) {
   let bytes = 0;
   async function visit(dir: string, parents: ((path: string) => boolean)[]) {
     const filters = [...parents];
-    if (!src.github) {
+    if (!selected) {
       const patterns = await optionalFile(join(root, dir, ".gitignore"));
-      if (!selected && patterns) {
+      if (patterns) {
         const local = ignore().add(patterns);
         filters.push((file) => local.ignores(file.slice(dir.length)));
       }

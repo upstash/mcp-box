@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>MCP Box</title>
     <link rel="stylesheet" href="/dashboard.css" />
-    <script defer src="/dashboard.js"></script>
+    <script type="module" src="/dashboard.js"></script>
   </head>
-  <body>
+  <body class="console">
     <svg aria-hidden="true" class="sprite" xmlns="http://www.w3.org/2000/svg">
       <symbol id="copy" viewBox="0 0 24 24">
         <rect x="8" y="8" width="13" height="13" rx="3" />
@@ -41,109 +41,467 @@
       <symbol id="close" viewBox="0 0 24 24">
         <path d="M6 6l12 12M18 6 6 18" />
       </symbol>
+      <symbol id="people" viewBox="0 0 24 24">
+        <path
+          d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 3.5a4 4 0 0 1 0 7.1M22 21v-2a4 4 0 0 0-3-3.9"
+        />
+      </symbol>
+      <symbol id="book" viewBox="0 0 24 24">
+        <path d="M12 6q-4-3-10-1v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14" />
+      </symbol>
+      <symbol id="exit" viewBox="0 0 24 24">
+        <path d="M10 4H5q-2 0-2 2v12q0 2 2 2h5m6-13 5 5-5 5M9 12h12" />
+      </symbol>
+      <symbol id="db" viewBox="0 0 24 24">
+        <path
+          d="M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"
+        />
+      </symbol>
+      <symbol id="filter-icon" viewBox="0 0 24 24">
+        <path d="M3 6h18M6 12h12M9 18h6" />
+      </symbol>
+      <symbol id="sort" viewBox="0 0 24 24">
+        <path d="M7 4v16M3 8l4-4 4 4m6-4v16m-4-4 4 4 4-4" />
+      </symbol>
+      <symbol id="up" viewBox="0 0 24 24">
+        <path d="M12 4v16M6 10l6-6 6 6" />
+      </symbol>
+      <symbol id="down" viewBox="0 0 24 24">
+        <path d="M12 4v16M6 14l6 6 6-6" />
+      </symbol>
+      <symbol id="gear" viewBox="0 0 24 24">
+        <path
+          d="M9 4l1-2h4l1 2 2 1 2-.2 2 3.4-1.5 1.8v4l1.5 1.8-2 3.4-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3.4L4.5 14v-4L3 8.2l2-3.4L7 5zM15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0"
+        />
+      </symbol>
+      <symbol id="prompt" viewBox="0 0 24 24">
+        <path
+          d="M5 3h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8l-5 3V5q0-2 2-2M7 8l3 3-3 3m6 0h4"
+        />
+      </symbol>
     </svg>
-    <header>
-      <div class="wrap top">
-        <div class="brand">
+    <header class="masthead">
+      <div class="container mast-inner">
+        <a class="brand" href="/" aria-label="MCP Box home">
           <svg viewBox="0 0 32 34" width="24" height="26" aria-hidden="true">
             <path fill="#00bb83" d="M16 1 31 9 16 17 1 9Z" />
             <path fill="#067752" d="m1 12 13.5 7.2V33L1 25.5Z" />
             <path fill="#009a70" d="M31 12 17.5 19.2V33L31 25.5Z" /></svg
-          >MCP Box
-        </div>
-        <span class="crumb">Dashboard</span>
-        <div class="right">
-          <span id="updated"></span
-          ><button
-            id="reload"
-            title="Refresh data and discover tools as a basic client"
-            aria-label="Refresh data and discover tools"
+          >MCP Box</a
+        >
+
+        <nav class="views" aria-label="Server navigation">
+          <a href="/" id="tools-tab"
+            ><svg class="i"><use href="#tool" /></svg>Tools</a
           >
-            <svg class="i"><use href="#refresh" /></svg>Refresh
+          <a href="/activity" id="activity-tab" hidden
+            ><svg class="i"><use href="#pulse" /></svg>Activity</a
+          >
+          <a href="/settings" id="settings-tab" hidden
+            ><svg class="i"><use href="#gear" /></svg>Settings</a
+          >
+          <a href="/team" id="team-open" hidden
+            ><svg class="i"><use href="#people" /></svg>Team</a
+          >
+          <a href="/docs" id="docs-tab"
+            ><svg class="i"><use href="#book" /></svg>Docs</a
+          >
+        </nav>
+        <div class="utilities">
+          <span hidden id="store-panel" class="storage"
+            ><span id="storage"></span
+          ></span>
+          <button id="logout" title="Sign out" aria-label="Sign out">
+            <svg class="i"><use href="#exit" /></svg>
           </button>
         </div>
       </div>
     </header>
-    <main class="wrap">
-      <div id="problem" role="alert" hidden></div>
-      <p id="loading" role="status">Loading dashboard…</p>
+    <main class="container workspace">
       <section id="content" hidden>
         <div class="intro">
           <div>
             <div class="title">
               <h1 id="name"></h1>
-              <span class="live">Running</span>
+              <span class="live" id="health" role="status"></span>
             </div>
             <div class="meta" id="meta"></div>
           </div>
           <div class="actions">
             <button id="copy-url">
-              <svg class="i"><use href="#copy" /></svg>Copy MCP URL</button
-            ><button class="dark" id="server-limit">
-              <svg class="i"><use href="#sliders" /></svg
-              ><span id="limit-label">Rate limit</span>
+              <svg class="i"><use href="#copy" /></svg>Copy MCP URL
+            </button>
+            <button id="copy-agent" class="dark">
+              <svg class="i"><use href="#prompt" /></svg>Copy agent prompt
             </button>
           </div>
         </div>
-        <section class="panel traffic" aria-label="Last 24 hours">
-          <div class="metrics">
-            <div class="volume">
-              <span>Tool calls <span class="range">24h</span></span
-              ><strong id="calls"></strong>
-              <div id="spark" aria-hidden="true"></div>
+      </section>
+      <div id="problem" role="alert" hidden></div>
+      <div class="toolbar">
+        <h2 id="current-view"></h2>
+        <div class="right">
+          <span id="updated" role="status"></span>
+          <label class="select-filter window" hidden>
+            <svg class="i"><use href="#time" /></svg>
+            <select id="hours" aria-label="Usage time range">
+              <option value="24">Last 24 hours</option>
+              <option value="12">Last 12 hours</option>
+              <option value="6">Last 6 hours</option>
+            </select>
+          </label>
+          <button id="reload" title="Refresh data" aria-label="Refresh data">
+            <svg class="i"><use href="#refresh" /></svg><span>Refresh</span>
+          </button>
+        </div>
+      </div>
+      <p id="loading" role="status">Loading…</p>
+      <div id="workspace" hidden>
+        <aside id="setup" hidden>
+          <div>
+            <strong id="setup-title"></strong>
+            <p id="setup-message"></p>
+          </div>
+          <button id="configure">Open settings</button>
+        </aside>
+        <section id="team" aria-label="Team management" hidden>
+          <section class="panel invitation">
+            <h2>Invite a member</h2>
+            <p>
+              Members can view docs and activity, change tool access and edit
+              limits. Only the owner can manage the team and server settings.
+            </p>
+            <form id="invite">
+              <label for="member-label">Member name</label>
+              <div class="invite-row">
+                <input
+                  id="member-label"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="e.g. Alex Chen"
+                  maxlength="64"
+                  required
+                />
+                <button class="dark">Create invite link</button>
+              </div>
+              <p>
+                Share the single-use link privately. Anyone with it can join
+                within 24 hours.
+              </p>
+            </form>
+            <div class="invite-row" id="invite-result" hidden>
+              <input
+                id="invite-url"
+                aria-label="Private invitation link"
+                readonly
+                autocomplete="off"
+              />
+              <button id="copy-invite" type="button">Copy link</button>
             </div>
-            <div><span>Blocked</span><strong id="blocked"></strong></div>
-            <div><span>Errors</span><strong id="errors"></strong></div>
-            <div><span>Avg. latency</span><strong id="latency"></strong></div>
+            <p id="team-status" role="status"></p>
+          </section>
+          <section class="panel">
+            <div class="table-bar">
+              <div class="table-title">
+                <h2>Members</h2>
+                <span class="count" id="member-count"></span>
+              </div>
+              <div class="filters">
+                <label class="search"
+                  ><svg class="i"><use href="#search" /></svg>
+                  <input
+                    type="search"
+                    id="member-filter"
+                    aria-label="Search members"
+                    placeholder="Search members"
+                /></label>
+                <label class="select-filter"
+                  ><svg class="i"><use href="#filter-icon" /></svg>
+                  <select id="member-scope" aria-label="Filter team">
+                    <option value="">Everyone</option>
+                    <option value="joined">Joined</option>
+                    <option value="invited">Invited</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="member-row member-head" aria-hidden="true">
+              <span>Name</span><span>Role</span><span>Invitation</span
+              ><span>Access</span>
+            </div>
+            <ul id="members"></ul>
+            <p id="member-status" role="status"></p>
+          </section>
+          <p class="footnote">
+            Names are labels you choose. A claimed invitation grants a 24-hour
+            dashboard session. To issue a fresh link, remove the entry and
+            invite the member again.
+          </p>
+        </section>
+        <section class="traffic" aria-label="Last 24 hours">
+          <div class="metrics panel">
+            <div class="metric calls">
+              <span>Tool calls</span>
+              <strong id="calls"></strong>
+              <div class="spark" id="spark-calls" aria-hidden="true"></div>
+            </div>
+            <div class="metric blocked">
+              <span>Blocked</span>
+              <strong id="blocked"></strong>
+              <div class="spark" id="spark-blocked" aria-hidden="true"></div>
+            </div>
+            <div class="metric errors">
+              <span>Errors</span>
+              <strong id="errors"></strong>
+              <div class="spark" id="spark-errors" aria-hidden="true"></div>
+            </div>
+            <div class="metric latency">
+              <span>Avg. latency</span>
+              <strong id="latency"></strong>
+              <div class="spark" id="spark-latency" aria-hidden="true"></div>
+            </div>
           </div>
         </section>
-        <div class="tabs">
-          <div class="tab-controls" role="group" aria-label="View">
-            <button id="tools-tab" aria-pressed="true">
-              <svg class="i"><use href="#tool" /></svg>Tools
-              <span id="count"></span></button
-            ><button id="activity-tab" aria-pressed="false">
-              <svg class="i"><use href="#pulse" /></svg>Activity
+        <div id="settings" hidden>
+          <nav aria-label="Settings" id="sections">
+            <button data-view="environment" aria-pressed="true">
+              Environment
             </button>
+            <button data-view="features">Features</button>
+            <button data-view="access">Authentication</button>
+            <button data-view="logs">Logs &amp; restart</button>
+          </nav>
+          <div class="panel settings-body">
+            <form id="environment" autocomplete="off">
+              <h2>Environment variables</h2>
+              <p>
+                Server code in this Box can read these values. Saved values stay
+                hidden here. Changes restart the server.
+              </p>
+              <p id="developer-key" hidden>
+                Use a dedicated
+                <a
+                  href="https://console.upstash.com/account/api"
+                  target="_blank"
+                  rel="noreferrer"
+                  >Upstash Developer API key</a
+                >. Callers share its permissions through enabled tools. Keep
+                deployment keys local.
+              </p>
+              <div id="variables"></div>
+              <div class="bar">
+                <button id="add-variable" type="button">+ Add variable</button>
+                <input
+                  hidden
+                  type="file"
+                  id="env-file"
+                  aria-label="Choose an environment file"
+                />
+                <button type="button" id="import">Import .env</button>
+                <button type="submit" class="dark">Save &amp; restart</button>
+              </div>
+            </form>
+            <form id="features" hidden>
+              <h2>Dashboard features</h2>
+              <p>Changes apply to all dashboard users immediately.</p>
+              <label
+                ><input type="checkbox" id="rateLimits" /><span
+                  >Rate limits<small
+                    >Set per-minute limits on the Tools tab. New deployments
+                    have no cap.</small
+                  ></span
+                ></label
+              >
+              <label
+                ><input type="checkbox" id="toolControls" /><span
+                  >Tool switches<small
+                    >Show controls for individual tools. Disabled tools stay
+                    blocked when switches are hidden.</small
+                  ></span
+                ></label
+              >
+              <label
+                ><input type="checkbox" id="activity" /><span
+                  >Activity tracking<small
+                    >Record tool names, outcomes and latency. Turning this off
+                    stops new events.</small
+                  ></span
+                ></label
+              >
+              <div class="bar">
+                <button class="dark">Save features</button>
+              </div>
+            </form>
+            <form id="access" hidden autocomplete="off">
+              <h2>MCP authentication</h2>
+              <p id="auth-current"></p>
+              <button type="button" id="client-prompt">
+                Copy agent prompt
+              </button>
+              <div id="switch-auth">
+                <label for="provider">Client access</label>
+                <select id="provider">
+                  <option value="">Private Box token</option>
+                  <option value="clerk">Clerk OAuth</option>
+                  <option value="workos">WorkOS AuthKit</option>
+                </select>
+                <div id="issuer-fields">
+                  <label for="issuer">Issuer URL</label
+                  ><input
+                    type="url"
+                    id="issuer"
+                    placeholder="https://your-provider-domain"
+                  />
+                  <label for="organization">Organization ID (optional)</label
+                  ><input
+                    id="organization"
+                    placeholder="org_…"
+                    pattern="org_[A-Za-z0-9_\-]{1,128}"
+                  />
+                  <p>
+                    Register this URL with the provider as the resource and JWT
+                    audience. Anyone authorized by this issuer for the URL can
+                    use enabled tools and shared credentials. Restrict sign-ups
+                    before sharing.
+                  </p>
+                  <code id="resource"></code>
+                  <p id="registration"></p>
+                </div>
+                <p>
+                  Switching between OAuth and the Box token changes the client
+                  URL and disables the previous endpoint.
+                </p>
+                <div class="bar">
+                  <button class="dark">Apply &amp; restart</button>
+                </div>
+              </div>
+            </form>
+            <section id="logs" hidden>
+              <h2>Server log</h2>
+              <p>
+                Startup and discovery events since the Box last woke. For full
+                server output, run <code id="log-command"></code> locally.
+              </p>
+              <ol id="events"></ol>
+              <div class="bar">
+                <button id="restart">Restart server</button>
+              </div>
+            </section>
+            <p role="status" id="settings-message"></p>
           </div>
-          <label class="search"
-            ><svg class="i"><use href="#search" /></svg
-            ><input
-              type="search"
-              placeholder="Search tools"
-              aria-label="Search tools"
-              id="filter"
-          /></label>
         </div>
-        <div id="history" class="panel" hidden>
-          <div class="chart-head">
-            <div class="legend">
-              <span>Successful</span><span>Blocked</span><span>Errors</span>
+        <div id="inventory">
+          <div id="history" class="panel" hidden>
+            <div class="chart-head">
+              <div class="legend">
+                <span>Successful</span><span>Blocked</span><span>Errors</span>
+              </div>
+              <div class="period">
+                <svg class="i"><use href="#time" /></svg
+                ><span id="range">Last 24 hours</span>
+              </div>
             </div>
-            <div class="period">
-              <svg class="i"><use href="#time" /></svg>Last 24 hours
+            <div
+              id="chart"
+              role="img"
+              aria-label="Hourly tool call volume"
+            ></div>
+          </div>
+          <div class="panel">
+            <div class="table-bar">
+              <div class="table-title">
+                <h2 id="list-title">Tools</h2>
+                <span class="count" id="list-size"></span>
+                <label id="mobile-order"
+                  ><svg class="i"><use href="#sort" /></svg
+                  ><select id="order" aria-label="Sort tools"></select
+                ></label>
+              </div>
+              <div class="filters">
+                <button id="server-limit">
+                  <svg class="i"><use href="#sliders" /></svg
+                  ><span id="limit-label">Rate limit</span>
+                </button>
+                <label class="search"
+                  ><svg class="i"><use href="#search" /></svg
+                  ><input
+                    type="search"
+                    placeholder="Search tools"
+                    aria-label="Search tools"
+                    id="filter"
+                /></label>
+                <label class="select-filter"
+                  ><svg class="i"><use href="#filter-icon" /></svg
+                  ><select id="scope" aria-label="Filter tools by status">
+                    <option value="">All tools</option>
+                    <option value="enabled">Enabled</option>
+                    <option value="disabled">Disabled</option>
+                  </select></label
+                >
+              </div>
+            </div>
+            <div id="catalog">
+              <div id="lists" role="group" aria-label="Tool lists">
+                <button data-list="tools">Latest list</button>
+                <button data-list="otherTools">Other clients</button>
+                <button data-list="inactiveTools">Inactive</button>
+              </div>
+            </div>
+            <table id="table" aria-label="Tools">
+              <thead></thead>
+              <tbody></tbody>
+            </table>
+            <div id="empty" role="status" hidden></div>
+          </div>
+          <footer>
+            <span id="summary"></span><span id="discovery" role="status"></span>
+          </footer>
+        </div>
+      </div>
+      <section id="documentation" hidden>
+        <div class="panel connect">
+          <h2>Connect a client</h2>
+          <p id="access-info"></p>
+          <div class="code-line">
+            <code id="endpoint"></code><button id="copy">Copy URL</button>
+          </div>
+          <details open>
+            <summary>Agent setup prompt</summary>
+            <p>
+              Paste this prompt into Claude Code, Codex or another coding agent
+              on the deployment machine.
+            </p>
+            <pre id="agent-preview"></pre>
+          </details>
+        </div>
+        <section class="panel commands">
+          <h2>CLI reference</h2>
+          <p id="cli-note"></p>
+          <div id="cli-commands"></div>
+        </section>
+        <section class="panel reference">
+          <div class="table-bar">
+            <div class="table-title">
+              <h2>Available tools</h2>
+              <span class="count" id="count"></span>
+            </div>
+            <div class="filters">
+              <label class="search"
+                ><svg class="i"><use href="#search" /></svg
+                ><input
+                  id="doc-filter"
+                  type="search"
+                  placeholder="Search tools"
+                  aria-label="Search documented tools"
+              /></label>
+              <button id="copy-markdown">Copy Markdown</button>
+              <button id="copy-json">Copy JSON</button>
             </div>
           </div>
-          <div id="chart" role="img" aria-label="Hourly tool call volume"></div>
-        </div>
-        <div class="panel">
-          <div id="catalog">
-            <div id="lists" role="group" aria-label="Tool lists">
-              <button data-list="tools">Latest list</button>
-              <button data-list="otherTools">Other clients</button>
-              <button data-list="inactiveTools">Inactive</button>
-            </div>
-          </div>
-          <table id="table" aria-label="Tools">
-            <thead></thead>
-            <tbody></tbody>
-          </table>
-          <div id="empty" role="status" hidden></div>
-        </div>
-        <footer>
-          <span id="summary"></span><span id="discovery" role="status"></span
-          ><span id="storage"></span>
-        </footer>
+          <p id="description"></p>
+          <div id="tools"></div>
+          <p hidden id="docs-empty">No matching tools</p>
+        </section>
       </section>
     </main>
     <dialog
@@ -182,6 +540,15 @@
         </div>
         <div role="alert" id="form-error"></div>
       </form>
+    </dialog>
+    <dialog id="copy-fallback" aria-labelledby="copy-heading">
+      <div class="dialog-top">
+        <h2 id="copy-heading">Copy manually</h2>
+        <button id="close-copy" class="square" aria-label="Close">
+          <svg class="i"><use href="#close" /></svg>
+        </button>
+      </div>
+      <textarea id="copy-text" aria-label="Text to copy" readonly></textarea>
     </dialog>
     <div id="notice" role="status" hidden></div>
   </body>

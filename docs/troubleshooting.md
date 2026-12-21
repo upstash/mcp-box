@@ -1,8 +1,30 @@
 # Troubleshooting MCP Box
 
+## Sign-in and Redis
+
+The wizard uses Upstash OAuth for both Box and Redis. To check the saved browser login with `mcp-box whoami`, unset `UPSTASH_BOX_API_KEY` first. Named commands use the authentication method saved for that deployment. Run `mcp-box login --no-browser` to open the link manually on the same machine. Verify the account or team has write access and can read the dedicated database's credentials. See [Upstash login and Redis](deployment.md#upstash-login-and-redis) for CI instructions.
+
+For a code change on an existing local project, run `mcp-box redeploy <name>` from its root. This reuses its dedicated database and URLs. The Box restarts briefly. Keep persistent files outside the project directory.
+
+If a Redis name is taken, the CLI tries once with a unique suffix. Check the Upstash Console for unused databases from earlier attempts. If you reach the database limit, use `mcp-box run --redis-db <id>` with an empty dedicated database with eviction disabled, or review your account limits.
+
+If failed deployment cleanup leaves a database behind, reuse its ID with `--redis-db` only if the database is empty. A temporary reservation can last up to 15 minutes. Uncommitted policies and staged tool scans expire after 30 minutes. Preserve existing data and choose a fresh database when needed. An unavailable policy after wake blocks tool calls until Redis recovers. Restore deleted policy data from a trusted backup or create a new deployment. A restart never resets a missing policy to allow all tools.
+
+## The dashboard says setup is required
+
+Open **Settings → Environment** as the deployment owner. Supply missing server credentials, then choose **Save & restart**. For `@upstash/mcp-server`, enter your Upstash email and a dedicated [Developer API key](https://console.upstash.com/account/api). The Upstash sign-in used to create Box and Redis stays local. For other projects, check their documentation for settings absent from `server.json`.
+
+If the server exits, open **Settings → Logs & restart**. Use `mcp-box logs <name>` locally for full output. Fix the values and restart the existing server. Source or build failures may still require a new deployment.
+
+## The dashboard asks me to sign in
+
+Run `mcp-box dashboard <name>` using the original `MCP_BOX_HOME`. For OAuth deployments, sign back into the same Upstash account and team with write access. For a deployment using local REST credentials, restore those credentials. If the browser cannot open, use `--link` and open the private link within 60 seconds. Request a new link after a failed attempt or session expiry. See [dashboard sign-in](deployment.md#dashboard-sign-in).
+
+Team members need a private invitation from the owner. If an invitation expired or was already used, the owner can remove the old entry in **Team** and create another.
+
 ## Find the first error
 
-If startup or tool discovery fails, save the CLI error before retrying. The CLI tries to collect the logs and delete the failed Box. With `--json`, the same message appears in the `error` field on stderr.
+If the wizard opens Settings, correct the configuration there. If deployment fails instead, save the CLI error before retrying. The CLI tries to collect the logs and delete the failed Box. With `--json`, the same message appears in the `error` field on stderr.
 
 - **Earlier startup output** shows a likely cause when the CLI detects an error before the final log excerpt. Start here if the last message only says `Connection closed` or `MCP server exited during startup`.
 - **Server log** shows up to 20 recent lines. In large logs, the CLI samples the beginning and end of the current file. It can miss an error in the middle.
@@ -22,14 +44,14 @@ Log reads and tests can wake a sleeping Box. To test a full restart on a disposa
 
 ## Fix dependency errors
 
-Pin the server version first. If the same command fails locally, check its dependencies before changing the Box settings. These examples cover specific versions tested with MCP Box 0.1.0. Recheck the pins when upgrading.
+Pin the server version first. If the same command fails locally, check its dependencies before changing the Box settings. These workarounds apply to the specific upstream versions shown. Recheck the pins when upgrading. The examples use `--dry-run`. To deploy, replace it with a [Redis option](deployment.md#upstash-login-and-redis).
 
 ### SQLite reports a missing `list_resources` method
 
 With `mcp-server-sqlite@2025.4.25`, an incompatible Python MCP SDK caused `AttributeError: 'Server' object has no attribute 'list_resources'`. Use [uvx’s `--with` option](https://docs.astral.sh/uv/guides/tools/#commands-with-plugins) to constrain the SDK for this command.
 
 ```sh
-mcp-box deploy --name books --dashboard -- \
+mcp-box deploy --dry-run --name books -- \
   uvx --with 'mcp<2' mcp-server-sqlite@2025.4.25 --db-path /workspace/home/app/books.sqlite
 ```
 
@@ -40,12 +62,18 @@ The database path is inside the Box. To bring an existing database, include a sa
 With `markitdown-mcp@0.0.1a9`, the resolver needed a specific [prerelease](https://docs.astral.sh/uv/concepts/resolution/#pre-release-handling) of `azure-ai-contentunderstanding`. Pin that dependency explicitly. Run the command below from a directory containing only the files you want to upload.
 
 ```sh
-mcp-box deploy . --name converter --runtime python --dashboard \
+mcp-box deploy . --dry-run --name converter --runtime python \
   --build 'uvx --with azure-ai-contentunderstanding==1.2.0b3 markitdown-mcp@0.0.1a9 --help' \
   --start 'exec uvx --with azure-ai-contentunderstanding==1.2.0b3 markitdown-mcp@0.0.1a9'
 ```
 
 The build runs the server’s `--help` command once, so dependency failures appear during installation. The start command uses the same versions on every wake. Only use this pattern if the server’s help command exits without starting a listener.
+
+## OAuth discovery points to a different host
+
+If `resource_metadata` fails validation after the server starts, check which variable the server uses for its public origin. The internal listener may correctly show `localhost:3000` even when OAuth advertises the wrong host. Set the server’s origin variable to the literal `${MCP_BOX_ORIGIN}` in your project’s `.env` or an explicit `--env-file`. The CLI resolves this value after the Box gets its URL. Keep the issuer and API base URL pointed at the intended services.
+
+See the [public origin example](deployment.md#configure-the-public-origin). The wizard sends the settings at runtime. The file itself stays outside the source archive, so a startup log about a missing optional `.env` can be normal.
 
 ## Check a custom HTTP server
 
@@ -56,14 +84,14 @@ mcp-box deploy ./my-server --dry-run --transport http --port 8080 --path /api/mc
   --build 'npm ci && npm run build' --start 'exec node dist/server.js'
 ```
 
-Check the preview, then remove `--dry-run` to deploy. The server should read `HOST` and `PORT` or bind to `0.0.0.0:8080` itself. A custom `--build` replaces automatic installation and compilation. The CLI passes arguments after `--` directly to a command. Use `--build` and `--start` with a source directory or repository.
+To deploy, replace `--dry-run` with a [Redis option](deployment.md#upstash-login-and-redis). The server should read `HOST` and `PORT` or bind to `127.0.0.1:8080` itself. A custom `--build` replaces automatic installation and compilation. The CLI passes arguments after `--` directly to a command. Use `--build` and `--start` with a local source directory.
 
 ## Browser tools appear but navigation fails
 
 After listing tools, open a trusted page and check its snapshot. Place `--browser` before `--` to provision Chromium. Configure the MCP server’s browser executable and launch options after `--`. This preview checks the deployment plan only.
 
 ```sh
-mcp-box deploy --dry-run --name browser --browser --dashboard -- \
+mcp-box deploy --dry-run --name browser --browser -- \
   npx -y @playwright/mcp@0.0.87 --headless --isolated --executable-path /usr/bin/chromium
 ```
 
@@ -71,6 +99,16 @@ When we deployed this Playwright version without `--dry-run`, the test Box liste
 
 ## The client needs authentication
 
-Keep the default Box bearer protection for ordinary servers. Register the deployment with `mcp-box connect memory --client claude` from the project where you run Claude Code. For a server that enforces its own OAuth login, use `--server-auth` and sign in from the client. The dashboard learns tools when that client lists them. A static Bearer server without OAuth metadata requires deploying without `--dashboard`.
+For `--oauth clerk` or `--oauth workos`, run `mcp-box inspect <name>` and compare the registered URL and token audience with the entire MCP URL including its path. If deployment returns `needs-registration`, the protected Box still exists. Verify the local Clerk app and instance or the WorkOS environment key, then use the printed retry command or `mcp-box register <name>`. After changes, reconnect and authorize again. Never paste tokens into issue reports.
 
-See [server-managed OAuth](https://github.com/upstash/mcp-box/blob/main/docs/deployment.md#server-managed-oauth) for discovery, custom login paths and a complete Upstash example.
+If WorkOS has the URL but the client cannot start login, review **Connect → Configuration**. A new client needs a supported registration method such as Client ID Metadata Documents or Dynamic Client Registration, or you must supply a pre-registered client. Check that the key used to register the URL belongs to the same environment as the issuer.
+
+- A `401` before sign-in starts discovery. Repeated `401` responses can indicate an expired token, the wrong issuer or audience, or an unsupported token type. Use JWT access tokens.
+- An organization `403` means the token lacks the required `org_id`. With Clerk, grant `user:org:read`. Select the required organization during sign-in.
+- A `503` during token verification can mean the signing keys are unavailable. Check issuer availability and retry after the indicated delay. Dashboard sign-in remains independent.
+
+See [gateway OAuth setup](deployment.md#gateway-oauth) for the provider settings.
+
+Keep the default Box bearer protection for ordinary servers. Paste the deployment prompt into Claude Code or Codex on the computer where you deployed. For a server that enforces its own OAuth login, use `--server-auth`. If tools or docs are empty, run `mcp-box tools <name> --login`, approve access in your browser and reload the page. Your Upstash deployment session cannot authorize MCP calls. For issuers without dynamic registration or loopback callbacks, list tools in a signed-in MCP client and reload. Static Bearer servers without OAuth metadata are unsupported.
+
+See [server-managed OAuth](deployment.md#server-managed-oauth) for discovery, custom login paths and public origin configuration.
