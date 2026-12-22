@@ -6,7 +6,12 @@ import {
   releaseDatabase,
 } from "./dashboard-login.js";
 import { z } from "zod";
-import { commitDeployment, newDeploymentId, type Restore } from "./recovery.js";
+import {
+  commitDeployment,
+  newDeploymentId,
+  rememberProject,
+  type Restore,
+} from "./recovery.js";
 import { providerSchema, registration } from "./provider.js";
 import type { BoxData } from "@upstash/box";
 import type { BoxHandle as Box } from "./control.js";
@@ -82,7 +87,7 @@ export function checkDeploymentName(name: string, rows: BoxData[]) {
   const suggestion = availableName(name, new Set(rows.map(nameOf)));
   if (suggestion === name) return;
   throw Error(
-    `Deployment "${name}" already exists. Use --name ${suggestion} to create a separate deployment. For a local project, use mcp-box redeploy ${name} to update it in place.`,
+    `Deployment "${name}" already exists. Use --name ${suggestion} to create a separate deployment. For a local project, use npx @upstash/mcp-box redeploy ${name} to update it in place.`,
   );
 }
 export async function lookup(name: string, auth?: Plan["upstashAuth"]) {
@@ -129,7 +134,6 @@ export async function resolveEndpoint(
   let path = local?.path ?? "/mcp";
   let serverAuth = local?.serverAuth;
   let oauth = local?.oauth;
-  let hasDashboard = !!local?.dashboard;
   // A dashboard-managed provider has its own preview. Never forward the
   // original Box token to that listener, even on a second computer.
   let target = origin;
@@ -152,7 +156,6 @@ export async function resolveEndpoint(
       throw Error("Invalid remote MCP path");
     path = meta.path;
     serverAuth = meta.auth === "server";
-    hasDashboard = !!meta.dashboard;
     if (meta.auth === "oauth") {
       oauth = providerSchema.parse(meta.oauth);
       if (alternate || preview.bearer_token) {
@@ -184,7 +187,7 @@ export async function resolveEndpoint(
       "No local token for this deployment. Set MCP_BOX_TOKEN to the original Box URL token.",
     );
   const dashboardUrl =
-    local?.dashboard && matchesDashboard(previews, local.dashboard)
+    local && matchesDashboard(previews, local.dashboard)
       ? local.dashboard.url
       : undefined;
   return {
@@ -192,10 +195,9 @@ export async function resolveEndpoint(
     dashboardUrl,
     docsUrl: dashboardUrl ? dashboardUrl + "/docs" : undefined,
     token,
-    deploymentId: local?.dashboard?.deploymentId,
+    deploymentId: local?.dashboard.deploymentId,
     source: local?.source,
     subdir: local?.subdir,
-    hasDashboard,
     auth:
       preview.bearer_token && !oauth
         ? "bearer"
@@ -462,7 +464,7 @@ export async function deploy(
       endpoint.url = alternate.origin + p.path;
       endpoint.token = undefined;
     }
-    report("Setting up dashboard and docs sign-in");
+    report("Setting up dashboard sign-in and tool docs");
     const dashboard = {
       ...(await wait(provisionDashboard(box, p.dashboard.adminPort))),
       name: p.name,
@@ -474,7 +476,6 @@ export async function deploy(
     };
     await wait(
       installDashboard(write, {
-        id: box.id,
         deploymentId,
         sessionId,
         url: origin + p.path,
@@ -544,8 +545,17 @@ export async function deploy(
     started = true;
     await wait(exec(box, start, "Starting server"));
     await wait(waitForPort(box, publicPort));
-    report("Verifying dashboard and docs sign-in", "Verify");
-    await wait(checkDashboard(dashboard));
+    report("Verifying dashboard sign-in and tool docs", "Verify");
+    await wait(
+      checkDashboard(
+        dashboard,
+        recovery
+          ? "existing"
+          : p.dashboard.features.publicDocs
+            ? "public"
+            : "private",
+      ),
+    );
     if (alternate && !p.oauth) {
       const dormant = await wait(
         anonymousStatus(alternate.origin + p.path, true),
@@ -618,6 +628,10 @@ export async function deploy(
         recovery,
         lock?.lease,
       );
+      if (plan.source)
+        await rememberProject(plan.source.root, box.id, dashboard).catch(() =>
+          report("Deployed, but could not link this folder locally.", "notice"),
+        );
       // A local cleanup failure cannot roll back an already committed handoff.
       if (recovery && recovery.id !== box.id) {
         try {
@@ -650,7 +664,7 @@ export async function deploy(
       ...(recovery &&
         p.oauth && {
           setup: [
-            `After saving settings, run mcp-box register ${p.name} for the new OAuth URL.`,
+            `After saving settings, run npx @upstash/mcp-box register ${p.name} for the new OAuth URL.`,
           ],
         }),
     });
@@ -838,8 +852,7 @@ export async function check(
       throw Error(
         "Expected a 401 Bearer challenge. Check the server's authentication configuration.",
       );
-    if (endpoint.oauth || endpoint.hasDashboard || endpoint.dashboardUrl)
-      await verifyDashboardOAuth(endpoint.url, probe, endpoint.oauth);
+    await verifyDashboardOAuth(endpoint.url, probe, endpoint.oauth);
     return {
       name: nameOf(row),
       sleep,

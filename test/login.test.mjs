@@ -422,6 +422,7 @@ test("wizard detects local manifests and stdio entries and excludes login storag
       rateLimits: true,
       toolControls: true,
       activity: false,
+      publicDocs: true,
     });
     await assert.rejects(
       plan(dir, [], { toolControls: false, disableTool: ["write"] }),

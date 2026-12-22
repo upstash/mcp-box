@@ -16,6 +16,15 @@ import { Box } from "@upstash/box";
 import { ui } from "../dist/prompts.js";
 import { wizard, serverHints } from "../dist/wizard.js";
 import { plan } from "../dist/plan.js";
+import { scriptedDeployment } from "../dist/scripted.js";
+import { save } from "../dist/access.js";
+import { oauthOwner } from "../dist/dashboard-login.js";
+import {
+  dashboardChoices,
+  newDeploymentId,
+  rememberProject,
+} from "../dist/recovery.js";
+import { redeploy } from "../dist/redeploy.js";
 import { withTemp } from "../dist/source.js";
 import {
   prepareRegistration,
@@ -160,6 +169,267 @@ function isolated(t, fn) {
     }
   });
 }
+
+async function localDeployment(
+  { project, home, deployments },
+  name,
+  options = {},
+) {
+  const deploymentId = newDeploymentId();
+  const id = "box_" + deployments.length;
+  const dashboard = {
+    name,
+    deploymentId,
+    sessionId: "1".repeat(32),
+    auth: "cli",
+    upstashAuth: "oauth",
+    url: "https://" + name + ".example.invalid",
+    redisUrl: "https://example.upstash.io",
+    createdAt: 42,
+  };
+  deployments.push({
+    id,
+    name: "mcp-box-" + name,
+    labels: ["mcp-box", "mcp-v1"],
+    status: "paused",
+  });
+  await save(id, {
+    dashboard,
+    path: "/mcp",
+    origin: "https://mcp.example.invalid",
+    source: "local",
+    createdAt: 42,
+  });
+  const receipts = join(home, "recovery");
+  await mkdir(receipts, { recursive: true });
+  const principal = oauthOwner({
+    email: "signed-in@example.com",
+    team: options.team ?? "personal",
+  });
+  await writeFile(
+    join(receipts, deploymentId + ".json"),
+    JSON.stringify({
+      name,
+      deploymentId,
+      principal,
+      hash: "hash",
+      excludedFiles: [],
+      upstashAuth: "oauth",
+      redisUrl: dashboard.redisUrl,
+    }),
+  );
+  if (!options.unlinked)
+    await rememberProject(options.root ?? project, id, dashboard);
+  return { id, deploymentId, dashboard };
+}
+
+test("agent updates pin the OAuth owner, skip previews' network access and never guess between links", (t) =>
+  isolated(t, async (state) => {
+    const { project, upstashRequests } = state;
+    const { id } = await localDeployment(state, "production");
+    const deploy = (opts = {}) => scriptedDeployment(project, [], opts);
+    assert.equal((await deploy({ dryRun: true })).target.id, id);
+    assert.equal(upstashRequests.length, 0);
+    const { target } = await deploy();
+    assert.equal(target.upstashAuth, "oauth");
+    assert.equal(target.id, id);
+    assert.equal(upstashRequests.length, 1);
+    await localDeployment(state, "staging");
+    await assert.rejects(deploy(), (e) => {
+      assert.equal(e.details.status, "needs-selection");
+      assert.deepEqual(e.details.deployments, ["production", "staging"]);
+      return true;
+    });
+    assert.equal(upstashRequests.length, 1);
+  }));
+
+test("an agent cannot update a folder linked to another team", (t) =>
+  isolated(t, async (state) => {
+    await localDeployment(state, "production", { team: "another-team" });
+    await assert.rejects(
+      scriptedDeployment(state.project, [], {}),
+      /account and credentials/,
+    );
+    assert.equal(state.upstashRequests.length, 1);
+  }));
+
+test("running the wizard again updates the linked Box without prompts or reading local settings", (t) =>
+  isolated(t, async (state) => {
+    const { project, requests, upstashRequests, text } = state;
+    const { id, deploymentId } = await localDeployment(state, "custom-name");
+    t.mock.method(process, "cwd", () => project);
+    await writeFile(join(project, ".env"), "NOT VALID");
+    await writeFile(
+      join(project, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: { other: { command: "other" } },
+      }),
+    );
+    const preview = await wizard(project, true);
+    assert.equal(preview.target.id, id);
+    assert.equal(upstashRequests.length, 0);
+    const { target, root } = await wizard();
+    assert.equal(target.action, "redeploy");
+    assert.equal(target.id, id);
+    assert.equal(target.deploymentId, deploymentId);
+    assert.equal(root, project);
+    assert.equal(ui.text.mock.calls.length, 0);
+    assert.equal(ui.confirm.mock.calls.length, 0);
+    assert.equal(ui.select.mock.calls.length, 0);
+    assert.match(text.join("\n"), /Local .env changes are skipped/);
+    assert.equal(upstashRequests.length, 2);
+    assert.deepEqual(requests, []);
+    await assert.rejects(
+      redeploy(target.name, root, () => {}, new AbortController().signal, {
+        ...target,
+        deploymentId: newDeploymentId(),
+      }),
+      /selected deployment changed/,
+    );
+  }));
+
+test("multiple links ask once for the deployment with no extra options or confirmation", (t) =>
+  isolated(t, async (state) => {
+    const { project } = state;
+    const prod = await localDeployment(state, "sample");
+    const staging = await localDeployment(state, "staging");
+    ui.select.mock.mockImplementationOnce(async ({ options }) => {
+      assert.deepEqual(
+        options.map((o) => o.value),
+        [prod.deploymentId, staging.deploymentId],
+      );
+      return staging.deploymentId;
+    });
+    assert.equal((await wizard(project)).target.id, staging.id);
+    assert.equal(ui.select.mock.calls.length, 1);
+    assert.equal(ui.confirm.mock.calls.length, 0);
+    assert.equal(ui.text.mock.calls.length, 0);
+    ui.select.mock.mockImplementationOnce(async () => Symbol("cancel"));
+    assert.equal(await wizard(project), undefined);
+  }));
+
+test("never offer updates across folders, teams, unsupported Boxes or reused names", (t) =>
+  isolated(t, async (state) => {
+    const { project, dir, deployments } = state;
+    const other = join(dir, "different", "sample");
+    await mkdir(other, { recursive: true });
+    await localDeployment(state, "sample", { root: other });
+    await localDeployment(state, "sample-2", { team: "other" });
+    assert.equal((await wizard(project)).p.summary.name, "sample-3");
+    await localDeployment(state, "sample-3");
+    deployments.at(-1).keep_alive = true;
+    await localDeployment(state, "sample-4");
+    deployments.at(-1).id = "replacement";
+    await assert.rejects(
+      wizard(project),
+      /Keep-alive servers cannot be updated in place/,
+    );
+    assert.equal(ui.select.mock.calls.length, 0);
+  }));
+
+test("a stale second link cannot cause a silent update of the remaining deployment", (t) =>
+  isolated(t, async (state) => {
+    await localDeployment(state, "production");
+    await localDeployment(state, "staging");
+    state.deployments.at(-1).id = "different-box";
+    ui.select.mock.mockImplementationOnce(async ({ options }) => {
+      assert.deepEqual(
+        options.map((o) => o.label),
+        ["Redeploy production"],
+      );
+      return Symbol("cancel");
+    });
+    assert.equal(await wizard(state.project), undefined);
+    assert.equal(ui.select.mock.calls.length, 1);
+  }));
+
+test("a matching name without a folder link never selects an update", (t) =>
+  isolated(t, async (state) => {
+    await localDeployment(state, "sample", { unlinked: true });
+    const { p, target } = await wizard(state.project);
+    assert.equal(target, undefined);
+    assert.equal(p.summary.name, "sample-2");
+    assert.equal(ui.select.mock.calls.length, 0);
+  }));
+
+test("dashboard without a name prefers the current folder and lists matching deployments only", (t) =>
+  isolated(t, async (state) => {
+    const { project, dir, requests, upstashRequests } = state;
+    await localDeployment(state, "other", { root: dir });
+    const prod = await localDeployment(state, "prod");
+    assert.deepEqual(
+      (await dashboardChoices(project)).map((d) => d.id),
+      [prod.id],
+    );
+    const staging = await localDeployment(state, "staging");
+    assert.deepEqual(
+      (await dashboardChoices(project)).map((d) => d.id),
+      [prod.id, staging.id],
+    );
+    assert.deepEqual([...requests, ...upstashRequests], []);
+  }));
+
+test("a new name explicitly creates a separate server in a linked folder", (t) =>
+  isolated(t, async (state) => {
+    await localDeployment(state, "production");
+    const { p } = await wizard(state.project, false, { name: "staging" });
+    assert.equal(p.summary.name, "staging");
+    assert.equal(p.summary.dashboard.redisSource, "create");
+    assert.equal(ui.select.mock.calls.length, 0);
+    assert.equal(ui.confirm.mock.calls.length, 1);
+  }));
+
+test("dry runs and new setup flags bypass the existing project prompt", (t) =>
+  isolated(t, async (state) => {
+    const { project, upstashRequests } = state;
+    await localDeployment(state, "sample");
+    await wizard(project, true);
+    assert.deepEqual(upstashRequests, []);
+    for (const opts of [
+      { name: "another" },
+      { env: false },
+      { public: true },
+      { redisDb: "empty" },
+    ])
+      assert.ok((await wizard(project, false, opts)).p);
+    assert.equal(ui.select.mock.calls.length, 0);
+  }));
+
+test("a missing Box needs confirmed deletion and explicit restore approval", (t) =>
+  isolated(t, async (state) => {
+    const { project, deployments, choices } = state;
+    const old = await localDeployment(state, "sample");
+    deployments.length = 0;
+    let status = 503;
+    globalThis.fetch.mock.mockImplementation(async (url) => {
+      if (url.endsWith("/token-info"))
+        return Response.json({ email: "signed-in@example.com" });
+      if (url.includes("?label=")) return Response.json([]);
+      assert.ok(url.endsWith("/box/" + old.id));
+      return new Response("", { status });
+    });
+    await assert.rejects(wizard(project), /503/);
+    assert.equal(ui.select.mock.calls.length, 0);
+    status = 404;
+    choices.confirm = false;
+    assert.equal(await wizard(project), undefined);
+    assert.equal(ui.select.mock.calls.length, 1);
+    assert.equal(ui.confirm.mock.calls.length, 1);
+    assert.equal(ui.confirm.mock.calls[0].arguments[0].initialValue, false);
+    choices.confirm = true;
+    const { target } = await wizard(project);
+    assert.equal(target.action, "restore");
+    assert.equal(target.deploymentId, old.deploymentId);
+    ui.select.mock.mockImplementationOnce(async ({ options }) => {
+      assert.deepEqual(
+        options.map((o) => o.value),
+        ["restore", "fresh"],
+      );
+      return "fresh";
+    });
+    const fresh = await wizard(project);
+    assert.equal(fresh.p.summary.name, "sample");
+  }));
 
 for (const scenario of [
   "logged out",
@@ -367,6 +637,7 @@ test("the wizard reviews project .env names, excludes the file and keeps deploym
         "UPSTASH_REDIS_REST_TOKEN=local-redis-value",
         "MCP_BOX_TOKEN=local-mcp-value",
         "WORKOS_API_KEY=local-workos-value",
+        "RESEND_API_KEY=local-resend-value",
         "CLERK_SECRET_KEY=local-clerk-value",
       ].join("\n"),
     );
@@ -412,9 +683,10 @@ test("project env selection is scoped, optional and never merged with --env-file
     const file = join(project, ".env");
     await writeFile(file, "IMPLICIT=first");
     const envFile = join(project, "server.env");
-    await writeFile(envFile, "EXPLICIT=second");
+    await writeFile(envFile, "EXPLICIT=second\nRESEND_API_KEY=server-key");
     assert.deepEqual((await wizard(project, false, { envFile })).p.env, {
       EXPLICIT: "second",
+      RESEND_API_KEY: "server-key",
     });
     assert.deepEqual(
       (await wizard(project, false, { env: false })).p.summary.envKeys,
@@ -441,7 +713,71 @@ test("project env selection is scoped, optional and never merged with --env-file
     );
   }));
 
-test("an empty directory asks for a path and multiple matches offer a choice", async (t) =>
+test("an empty folder offers weather before login and creates an editable private stdio project", (t) =>
+  isolated(t, async ({ dir, upstashRequests, text }) => {
+    const cwd = join(dir, "my-project");
+    await mkdir(cwd);
+    t.mock.method(process, "cwd", () => cwd);
+    ui.select.mock.mockImplementationOnce(async ({ options }) => {
+      assert.equal(upstashRequests.length, 0);
+      assert.deepEqual(
+        options.map((o) => o.value),
+        ["weather", "other"],
+      );
+      return "weather";
+    });
+    const result = await wizard();
+    assert.equal(result.weather, true);
+    assert.equal(result.p.source.root, cwd);
+    assert.equal(result.p.summary.name, "weather");
+    assert.equal(result.p.summary.auth, "bearer");
+    assert.equal(result.p.summary.transport, "stdio");
+    assert.deepEqual(result.p.summary.envKeys, []);
+    assert.equal(result.p.summary.packageManager, "npm");
+    assert.deepEqual(
+      result.p.files.sort(),
+      [".gitignore", "README.md", "package.json", "server.js"].sort(),
+    );
+    assert.equal(ui.select.mock.calls.length, 1);
+    assert.ok(text.some((line) => line.includes("Edit server.js")));
+    assert.ok(text.some((line) => line.includes("Open-Meteo")));
+    // It is a normal, detectable project on a fresh invocation.
+    await wizard(undefined, true);
+    assert.equal(ui.select.mock.calls.length, 1);
+  }));
+
+test("weather preview, cancellation and choosing another path leave an empty folder untouched", (t) =>
+  isolated(t, async ({ dir, project, upstashRequests, requests, text }) => {
+    const cwd = join(dir, "empty");
+    await mkdir(cwd);
+    await writeFile(join(cwd, ".DS_Store"), "");
+    await wizard(cwd, true);
+    assert.ok(text.some((line) => line.includes("Open-Meteo")));
+    assert.deepEqual(await readdir(cwd), [".DS_Store"]);
+    ui.select.mock.mockImplementationOnce(async () => Symbol("cancel"));
+    assert.equal(await wizard(cwd), undefined);
+    assert.deepEqual([...upstashRequests, ...requests], []);
+    ui.select.mock.mockImplementationOnce(async () => "other");
+    ui.text.mock.mockImplementationOnce(async () => project);
+    assert.equal((await wizard(cwd)).p.source.root, project);
+    assert.deepEqual(await readdir(cwd), [".DS_Store"]);
+  }));
+
+test("weather creation rechecks the directory after selection, before sign-in", (t) =>
+  isolated(t, async ({ dir, upstashRequests }) => {
+    const cwd = join(dir, "empty");
+    await mkdir(cwd);
+    ui.select.mock.mockImplementationOnce(async () => {
+      await writeFile(join(cwd, "server.js"), "existing");
+      return "weather";
+    });
+    await assert.rejects(wizard(cwd), /no longer empty/);
+    assert.equal(await readFile(join(cwd, "server.js"), "utf8"), "existing");
+    assert.deepEqual(await readdir(cwd), ["server.js"]);
+    assert.deepEqual(upstashRequests, []);
+  }));
+
+test("an unrecognized project asks for a path and multiple matches offer a choice", async (t) =>
   isolated(t, async ({ choices, dir, project }) => {
     choices.provider = "bearer";
     t.mock.method(process, "cwd", () => dir);
@@ -513,6 +849,7 @@ test("ordinary runs have a single name and deployment prompt after review", asyn
       rateLimits: true,
       toolControls: true,
       activity: true,
+      publicDocs: true,
     });
     assert.equal(p.summary.dashboard.rateLimit, 0);
     assert.deepEqual(p.summary.dashboard.disabled, []);
@@ -1019,10 +1356,15 @@ test("an explicit Redis ID skips creation and works independently of server OAut
     );
   }));
 
-test("Upstash Console sign-in comes before project selection even with automation credentials", async (t) =>
+test("select a project before Upstash sign-in, even with automation credentials", async (t) =>
   isolated(t, async ({ project, home, choices }) => {
     choices.provider = "bearer";
     await unlink(join(home, ".upstash-login.json"));
+    ui.text.mock.mockImplementationOnce(async ({ message }) => {
+      assert.match(message, /Where is your MCP project/);
+      assert.equal(globalThis.fetch.mock.calls.length, 0);
+      return project;
+    });
     globalThis.fetch.mock.mockImplementation(async (url) => {
       assert.equal(url, "https://clerk.upstash.com/oauth/register");
       return new Response(null, { status: 503 });
@@ -1032,7 +1374,7 @@ test("Upstash Console sign-in comes before project selection even with automatio
       /Upstash sign-in failed/,
     );
     assert.equal(globalThis.fetch.mock.calls.length, 1);
-    assert.equal(ui.text.mock.calls.length, 0);
+    assert.equal(ui.text.mock.calls.length, 1);
     assert.equal(ui.select.mock.calls.length, 0);
     assert.equal(ui.multiselect.mock.calls.length, 0);
     assert.equal(ui.confirm.mock.calls.length, 0);

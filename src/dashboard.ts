@@ -9,7 +9,7 @@ import { protect, redisCredentialsGuide } from "./diagnostics.js";
 import type { Plan } from "./plan.js";
 import type { Report } from "./logs.js";
 
-type Login = Pick<NonNullable<Credentials["dashboard"]>, "url" | "createdAt">;
+type Login = Pick<Credentials["dashboard"], "url" | "createdAt">;
 
 export function matchesDashboard(
   previews: {
@@ -114,7 +114,7 @@ async function createRedis(
     if (reason === "quota")
       throw Error(
         failure +
-          " Redis database limit reached. To update an existing local server, use mcp-box redeploy <name>. For a new server, use --redis-db <id> with an empty dedicated database or check your account limits.",
+          " Redis database limit reached. To update an existing local server, use npx @upstash/mcp-box redeploy <name>. For a new server, use --redis-db <id> with an empty dedicated database or check your account limits.",
       );
     throw Error(
       failure +
@@ -148,11 +148,11 @@ export async function resolveRedis(
     );
   if (source === "required")
     throw Error(
-      "A dedicated Redis database is required. Use --redis-db <id> or --create-redis after mcp-box login, or --dashboard-redis with local Redis REST credentials.",
+      "A dedicated Redis database is required. Use --redis-db <id> or --create-redis after npx @upstash/mcp-box login, or --dashboard-redis with local Redis REST credentials.",
     );
   if (plan.upstashAuth === "box-api-key")
     throw Error(
-      "Unset UPSTASH_BOX_API_KEY and use mcp-box login to select or create Redis in the same account. For automation use --dashboard-redis.",
+      "Unset UPSTASH_BOX_API_KEY and use npx @upstash/mcp-box login to select or create Redis in the same account. For automation use --dashboard-redis.",
     );
   report(
     source === "create"
@@ -232,7 +232,6 @@ export async function provisionDashboard(box: Box, port: number) {
 export async function installDashboard(
   write: (name: string, body: string) => Promise<unknown>,
   config: {
-    id: string;
     deploymentId: string;
     sessionId: string;
     url: string;
@@ -248,6 +247,7 @@ export async function installDashboard(
     "dashboard_auth.py",
     "signin.html",
     "signin.js",
+    "docs.html",
     "docs.js",
     "redis_state.py",
     "discovery.py",
@@ -263,11 +263,10 @@ export async function installDashboard(
     );
     await write(file, content);
   }
-  const { id, url, admin, redis } = config;
+  const { url, admin, redis } = config;
   await write(
     "dashboard.json",
     JSON.stringify({
-      id,
       deploymentId: config.deploymentId,
       sessionId: config.sessionId,
       url,
@@ -279,7 +278,10 @@ export async function installDashboard(
   );
 }
 
-export async function checkDashboard(access: Login) {
+export async function checkDashboard(
+  access: Login,
+  docsAccess: "public" | "private" | "existing" = "public",
+) {
   const get = (path: string) =>
     fetch(access.url + path, {
       redirect: "error",
@@ -289,9 +291,17 @@ export async function checkDashboard(access: Login) {
   await anonymous.body?.cancel();
   if (anonymous.status !== 401)
     throw Error("Dashboard data is missing its authentication check.");
-  for (const path of ["/", "/docs"]) {
-    const res = await get(path);
-    if (!res.ok || !(await res.text()).includes('id="signin"'))
-      throw Error("Dashboard sign-in page check failed.");
-  }
+  const dashboard = await get("/");
+  if (!dashboard.ok || !(await dashboard.text()).includes('id="signin"'))
+    throw Error("Dashboard sign-in page check failed.");
+  const docs = await get("/docs");
+  const html = await docs.text();
+  if (
+    !docs.ok ||
+    !(
+      (docsAccess !== "private" && html.includes("data-public-docs")) ||
+      (docsAccess !== "public" && html.includes('id="signin"'))
+    )
+  )
+    throw Error("Documentation access check failed.");
 }

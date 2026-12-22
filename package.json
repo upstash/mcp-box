@@ -1,6 +1,6 @@
 {
   "name": "@upstash/mcp-box",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Deploy local stdio and HTTP MCP servers to Upstash Box with a private dashboard, searchable docs and tool controls.",
   "license": "MIT",
   "author": "Upstash",
@@ -26,12 +26,16 @@
   },
   "files": [
     "dist/*.js",
+    "examples/weather/package.json",
+    "examples/weather/server.js",
+    "examples/weather/README.md",
     "dashboard/gateway.py",
     "dashboard/log_filter.py",
     "dashboard/runtime.py",
     "dashboard/dashboard_auth.py",
     "dashboard/signin.html",
     "dashboard/signin.js",
+    "dashboard/docs.html",
     "dashboard/docs.js",
     "dashboard/redis_state.py",
     "redis/commit.lua",
@@ -60,7 +64,7 @@
   "scripts": {
     "build": "tsc && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
     "prepack": "npm run build",
-    "lint": "tsc --noEmit && prettier --check src test dashboard scripts .github package.json *.md docs skills",
+    "lint": "tsc --noEmit && prettier --check src test dashboard scripts examples/weather .github package.json *.md docs skills",
     "lint:python": "uvx ruff@0.16.3 check dashboard test && uvx ruff@0.16.3 format --check dashboard test",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:dashboard": "uv run --isolated --with aiohttp==3.14.5 --with 'PyJWT[crypto]==2.15.1' --with 'fakeredis[lua]==2.41.0' python -m unittest discover -s test -p 'test_*.py'",

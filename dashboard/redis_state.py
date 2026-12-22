@@ -31,12 +31,12 @@ FAILURES = (
 # already exist on wake. Losing it must never silently enable disabled tools.
 INITIALIZE = """
 if redis.call('HEXISTS', KEYS[1], 'server') == 1 then return 0 end
-for i=3,#ARGV do
+for i=2,#ARGV do
   redis.call('HSET', KEYS[1], 'tool:' .. ARGV[i], '[false,0]')
 end
 redis.call('HSET', KEYS[1], 'server', ARGV[1])
 -- Uncommitted deploys must not strand a database after a CLI crash.
-if ARGV[2] ~= '' then redis.call('EXPIRE', KEYS[1], 1800) end
+redis.call('EXPIRE', KEYS[1], 1800)
 return 1
 """
 UPDATE = """
@@ -68,11 +68,9 @@ class RedisState:
     def __init__(self, client, config):
         self.client = client
         self.redis = config["redis"]
-        self.prefix = "mcp-box:{" + config.get("deploymentId", config["id"]) + "}:"
-        self.session = config.get("sessionId")
-        self.auth_prefix = self.prefix + (
-            "auth:" + self.session + ":" if self.session else ""
-        )
+        self.prefix = "mcp-box:{" + config["deploymentId"] + "}:"
+        self.session = config["sessionId"]
+        self.auth_prefix = self.prefix + "auth:" + self.session + ":"
         self.policy = self.prefix + "policy"
 
     async def execute(self, *args):
@@ -85,7 +83,6 @@ class RedisState:
             1,
             self.policy,
             json.dumps([True, limit]),
-            self.session or "",
             *disabled,
         ) not in (0, 1):
             raise ValueError("Redis write check failed")
@@ -105,7 +102,7 @@ class RedisState:
         return policy
 
     async def update(self, key, value):
-        if key == "catalog" and self.session:
+        if key == "catalog":
             # A replacement may discover different tools before verification
             # finishes. Promote its scan only when the CLI commits the handoff.
             if await self.execute(
@@ -138,8 +135,6 @@ class RedisState:
             raise ValueError("Redis policy unavailable")
 
     async def save_runtime(self, plan, values):
-        if not self.session:
-            return
         # A replacement rotates the session namespace. Reject late writes by a
         # previous gateway. Variable values and commands never enter this record.
         keys = {

@@ -49,12 +49,16 @@ def field(body, key):
 # valid again when an owner reuses the same human-readable label.
 INVITE = """
 if not redis.call('HGET', KEYS[1], 'owner') then return 'offline' end
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return 'duplicate' end
-if redis.call('HLEN', KEYS[2]) >= 100 then return 'full' end
+local exists = redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1
+if ARGV[4] == 'renew' then
+  if not exists then return 'missing' end
+elseif exists then return 'duplicate'
+elseif redis.call('HLEN', KEYS[2]) >= 100 then return 'full' end
 if tonumber(redis.call('GET', KEYS[3]) or 0) >= 60 then return 'limited' end
 if redis.call('INCR', KEYS[3]) == 1 then redis.call('EXPIRE', KEYS[3], 3600) end
 if not redis.call('SET', KEYS[4], ARGV[1] .. '|' .. ARGV[2], 'EX', ARGV[3], 'NX') then return 'offline' end
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+redis.call('SREM', KEYS[5], ARGV[1])
 return 'ok'
 """
 
@@ -86,7 +90,9 @@ return 1
 
 
 class DashboardAuth:
-    def __init__(self, state, origin):
+    def __init__(self, store, origin):
+        self.store = store
+        state = store.state
         self.state = state
         self.origin = origin
         self.prefix = state.prefix
@@ -133,12 +139,28 @@ class DashboardAuth:
         ):
             raise web.HTTPForbidden()
         path = request.path
+        if path == "/api/docs" and request.method in ("GET", "HEAD"):
+            return await handler(request)
         if (
             path in PAGES
             or path.startswith("/api/")
             and path not in ("/api/verify", "/api/logout")
         ):
-            role = await self.role(request)
+            if path == "/docs":
+                # Sessions keep dashboard navigation. Anonymous visitors get
+                # the standalone reference only when docs are public.
+                try:
+                    role = await self.role(request)
+                except web.HTTPServiceUnavailable:
+                    role = 0
+                if role not in (1, 2):
+                    # During first deployment the shell is checked before policy
+                    # initialization. The catalog API always requires a valid policy.
+                    await self.store.restore()
+                    if self.store.features["publicDocs"]:
+                        return web.FileResponse(Path(__file__).with_name("docs.html"))
+            else:
+                role = await self.role(request)
             if role not in (1, 2):
                 if path in PAGES:
                     return web.FileResponse(Path(__file__).with_name("signin.html"))
@@ -154,20 +176,25 @@ class DashboardAuth:
         return await handler(request)
 
     async def invite(self, request):
-        label = field(await payload(request), "label")
+        body = await payload(request)
+        label = field(body, "label")
         token = secret()
         result = await self.execute(
             "EVAL",
             INVITE,
-            4,
+            5,
             self.owner,
             self.members,
             self.prefix + "invite-limit",
             self.auth_prefix + "invite:" + digest(token),
+            self.active,
             label,
             secret(),
             INVITE_TTL,
+            "renew" if body.get("renew") is True else "new",
         )
+        if result == "missing":
+            raise web.HTTPNotFound()
         if result in ("full", "duplicate", "limited"):
             return web.json_response(
                 {"error": result}, status=429 if result == "limited" else 409

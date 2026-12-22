@@ -29,7 +29,14 @@ PLAN = {
 CONFIG = {
     "url": "https://mcp.invalid/rpc",
     "admin": "https://admin.invalid",
-    "id": "box-test",
+    "deploymentId": "box-test",
+    "sessionId": "current",
+}
+FEATURES = {
+    "rateLimits": True,
+    "toolControls": True,
+    "activity": True,
+    "publicDocs": True,
 }
 TOOLS = [{"name": "echo", "description": "<untrusted>"}, {"name": "calc"}]
 HEADERS = {"Origin": CONFIG["admin"], "X-MCP-Box": "dashboard"}
@@ -47,7 +54,8 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.redis = await self.enable_redis()
         self.state = RedisState(self.client, self.config)
         await self.state.initialize(0)
-        self.store = Store(self.state)
+        self.redis.hset(self.state.prefix + "deployment", "session", self.state.session)
+        self.store = Store(self.state, FEATURES)
         self.addCleanup(self.store.db.close)
         self.gateway = Gateway(self.store, self.client, PLAN, self.config)
         self.calls = []
@@ -76,7 +84,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         )
         self.admin_session = "a" * 43
         self.redis.set(
-            self.state.prefix + "session:" + digest(self.admin_session),
+            self.state.auth_prefix + "session:" + digest(self.admin_session),
             self.owner + "|owner",
             ex=3600,
         )
@@ -579,6 +587,40 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["tool:sensitive"], [False, 0])
         self.assertEqual(state["server"], [True, 9])
 
+    async def test_unlimited_calls_use_warm_policy_and_do_not_wait_for_tracking(self):
+        await self.rpc()
+        await self.change("echo", enabled=False)
+        hold = asyncio.Event()
+
+        async def slow_metrics(*args):
+            await hold.wait()
+
+        with (
+            patch.object(self.state, "record", side_effect=slow_metrics),
+            patch.object(
+                self.state,
+                "execute",
+                side_effect=AssertionError("unexpected rate check"),
+            ),
+        ):
+            try:
+                self.assertEqual(
+                    (await asyncio.wait_for(self.rpc("calc"), 1)).status, 200
+                )
+                self.assertEqual(
+                    (await asyncio.wait_for(self.rpc("echo"), 1)).status, 403
+                )
+                self.assertEqual(len(self.store.writes), 2)
+            finally:
+                hold.set()
+                await self.store.drain()
+        self.online = False
+        self.assertEqual((await self.rpc("calc")).status, 200)
+        self.assertEqual((await self.rpc("echo")).status, 403)
+        await self.store.drain()
+        self.store.ready = False
+        self.assertEqual((await self.rpc("calc")).status, 503)
+
     async def test_redis_rest_script_enforces_both_limits_and_fails_closed(self):
         fake = self.redis
         await self.rpc()
@@ -603,7 +645,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         await self.change(limit=100)
         for i in range(150):
             await self.store.record("echo", "disabled", i)
-        reopened = Store(self.state)
+        reopened = Store(self.state, FEATURES)
         self.assertTrue(await reopened.restore())
         self.addCleanup(reopened.db.close)
         self.assertFalse(reopened.tool("echo")["enabled"])
@@ -636,21 +678,18 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         return await self.admin.post("/api/refresh", headers=headers, json={})
 
     async def reopen(self):
-        store = Store(self.state)
+        store = Store(self.state, FEATURES)
         self.addCleanup(store.db.close)
         self.assertTrue(await store.restore())
         return store
 
-    async def test_legacy_names_load_and_next_refresh_saves_docs(self):
+    async def test_invalid_catalog_keeps_policy_until_refresh_replaces_it(self):
         await self.state.update("catalog", [123, ["echo", "calc"]])
         await self.state.update("tool:echo", [False, 25])
         response = await self.admin.get("/api/docs")
         data = await response.json()
-        self.assertTrue(data["snapshot"])
-        self.assertEqual(data["catalogWarning"], "names-only")
-        self.assertEqual(self.names(), ["calc", "echo"])
-        self.assertEqual(self.store.tool("echo")["last_seen"], 123)
-        self.assertEqual([x["name"] for x in data["tools"]], ["calc"])
+        self.assertEqual(data["catalogWarning"], "unavailable")
+        self.assertEqual(data["tools"], [])
         self.assertEqual((await self.refresh()).status, 200)
         reopened = await self.reopen()
         self.assertIsNone(reopened.overview()["catalogWarning"])
@@ -662,8 +701,8 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         await self.state.update("tool:echo", [False, 3])
         for invalid in [
             "bad JSON",
-            json.dumps([123, ["partial", "partial"]]),
-            json.dumps([123, ["bad-\ud800"]]),
+            json.dumps({"version": 2, "seen": 123, "tools": [["partial", "", []]] * 2}),
+            json.dumps({"version": 2, "seen": 123, "tools": [["bad-\ud800", "", []]]}),
             json.dumps(
                 {
                     "version": 2,
@@ -869,7 +908,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.names("otherTools"), ["echo", "staff"])
         self.assertEqual(self.names("inactiveTools"), ["calc"])
         self.assertNotIn("-secret", "".join(self.store.db.iterdump()))
-        reopened = Store(self.state)
+        reopened = Store(self.state, FEATURES)
         self.addCleanup(reopened.db.close)
         self.assertTrue(await reopened.restore())
         self.assertFalse(reopened.tool("echo")["enabled"])
@@ -957,6 +996,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             "toolControls": False,
             "activity": False,
             "rateLimits": False,
+            "publicDocs": True,
         }
         await self.rpc()
         for fields in [{"tool": "echo", "enabled": False}, {"tool": None, "limit": 5}]:
@@ -985,7 +1025,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         data = str(self.redis.hgetall(self.state.policy))
         for text in ("personal", "cookie", "private"):
             self.assertNotIn(text, data)
-        reopened = Store(self.state)
+        reopened = Store(self.state, FEATURES)
         self.addCleanup(reopened.db.close)
         self.assertTrue(await reopened.restore())
         self.assertEqual(reopened.overview()["limit"], 5)
@@ -1004,6 +1044,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.rpc("echo")).status, 503)
         self.online = True
         self.assertEqual((await self.rpc("echo")).status, 403)
+        await self.change(limit=1)
         self.redis.delete(self.state.policy)
         self.assertEqual((await self.rpc("calc")).status, 503)
         self.assertEqual((await self.rpc()).status, 503)
@@ -1042,18 +1083,35 @@ class Controls(unittest.IsolatedAsyncioTestCase):
 
     async def test_dashboard_signin_one_use_expiration_and_logout(self):
         self.admin.session.headers.clear()
-        for path in ["/", "/docs", "/login", "/team", "/settings", "/activity"]:
+        for path in ["/", "/login", "/team", "/settings", "/activity"]:
             page = await self.admin.get(path)
             self.assertEqual(page.status, 200)
             self.assertIn('id="signin"', await page.text())
             self.assertEqual(page.headers.get("Referrer-Policy"), "no-referrer")
-        for path in ["/api/overview", "/api/docs", "/api/team"]:
+        docs = await self.admin.get("/docs")
+        self.assertEqual(docs.status, 200)
+        html = await docs.text()
+        self.assertIn("data-public-docs", html)
+        for admin_only in [
+            'id="signin"',
+            'id="settings-tab"',
+            "/dashboard.js",
+            'id="team-open"',
+        ]:
+            self.assertNotIn(admin_only, html)
+        self.assertFalse(docs.cookies)
+        self.assertIn("no-store", docs.headers["Cache-Control"])
+        self.assertEqual((await self.admin.get("/api/docs")).status, 200)
+        for path in ["/api/overview", "/api/settings", "/api/team"]:
             self.assertEqual((await self.admin.get(path)).status, 401)
         for path in [
             "/api/team/invite",
             "/api/team/remove",
             "/api/policy",
             "/api/refresh",
+            "/api/features",
+            "/api/settings",
+            "/api/docs",
         ]:
             self.assertEqual(
                 (await self.admin.post(path, json={}, headers=HEADERS)).status, 401
@@ -1062,7 +1120,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             (await self.admin.post("/api/login", headers=HEADERS, json={})).status, 401
         )
         token = "b" * 43
-        key = self.state.prefix + "link:" + digest(token)
+        key = self.state.auth_prefix + "link:" + digest(token)
         self.redis.set(key, self.owner + "|owner", ex=60)
         self.assertEqual(
             (await self.admin.post("/api/verify", json={"token": token})).status, 403
@@ -1092,6 +1150,26 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             "/api/verify", headers=HEADERS, json={"token": token, "invite": invite}
         )
 
+    async def test_renewing_access_replaces_old_sessions_and_pending_links(self):
+        async def issue(renew):
+            response = await self.admin.post(
+                "/api/team/invite",
+                headers=HEADERS,
+                json={"label": "Alex", "renew": renew},
+            )
+            self.assertEqual(response.status, 200)
+            return (await response.json())["url"].split("=")[-1]
+
+        first = await self.verify(await issue(False), True)
+        pending = await issue(True)
+        current = await issue(True)
+        self.assertEqual((await self.verify(pending, True)).status, 401)
+        self.admin.session.headers["Cookie"] = (
+            COOKIE + "=" + first.cookies[COOKIE].value
+        )
+        self.assertEqual((await self.admin.get("/api/overview")).status, 401)
+        self.assertEqual((await self.verify(current, True)).status, 200)
+
     async def test_owner_invites_and_removal_invalidates_links_and_sessions(self):
         owner = self.admin.session.headers["Cookie"]
 
@@ -1115,7 +1193,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         url = (await issued.json())["url"]
         self.assertTrue(url.startswith(CONFIG["admin"] + "/login#invite="))
         token = url.split("=")[-1]
-        key = self.state.prefix + "invite:" + digest(token)
+        key = self.state.auth_prefix + "invite:" + digest(token)
         self.assertTrue(0 < self.redis.ttl(key) <= 86400)
         self.assertNotIn(token, str(self.redis.keys()))
         self.assertEqual((await team("invite")).status, 409)
@@ -1179,6 +1257,10 @@ class Controls(unittest.IsolatedAsyncioTestCase):
                                     "default": "never-save",
                                     "examples": ["never-save"],
                                 },
+                                "days": {
+                                    "anyOf": [{"type": "integer"}, {"type": "null"}],
+                                    "description": "Forecast days",
+                                },
                                 "options": {
                                     "type": "object",
                                     "properties": {"secret": {"default": "never-save"}},
@@ -1194,6 +1276,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         await self.rpc()
         await self.change("calc", enabled=False)
         await self.change("echo", limit=7)
+        self.admin.session.headers.clear()
         response = await self.admin.get("/api/docs")
         self.assertEqual(response.status, 200)
         data = await response.json()
@@ -1206,22 +1289,77 @@ class Controls(unittest.IsolatedAsyncioTestCase):
                     "limit": 7,
                     "inputs": [
                         {"name": "text", "type": "string", "required": True},
+                        {
+                            "name": "days",
+                            "type": "integer",
+                            "required": False,
+                            "description": "Forecast days",
+                        },
                         {"name": "options", "type": "object", "required": False},
                     ],
                 }
             ],
         )
+        self.assertEqual(
+            set(data),
+            {
+                "name",
+                "url",
+                "auth",
+                "oauth",
+                "tools",
+                "status",
+                "lastDiscovery",
+                "snapshot",
+                "catalogWarning",
+                "limit",
+            },
+        )
+        self.assertNotIn("never-save", str(data))
         self.assertNotIn("never-save", str(self.redis.hgetall(self.state.policy)))
         self.assertIn("Echo text", str(self.redis.hgetall(self.state.policy)))
         reopened = await self.reopen()
         admin = await self.connect(admin_app(reopened, PLAN, self.config))
-        admin.session.headers["Cookie"] = self.admin.session.headers["Cookie"]
         restored = await (await admin.get("/api/docs")).json()
         self.assertTrue(restored["snapshot"])
         self.assertIsNone(restored["catalogWarning"])
         self.assertEqual(restored["tools"], data["tools"])
         self.assertEqual(reopened.tool("calc")["description"], "Disabled")
         self.assertEqual([method for method, _ in self.log], ["tools/list"])
+
+    async def test_incomplete_feature_state_never_defaults_to_public_docs(self):
+        incomplete = FEATURES.copy()
+        del incomplete["publicDocs"]
+        with self.assertRaises(ValueError):
+            Store(self.state, incomplete)
+        await self.state.update("features", incomplete)
+        self.assertEqual((await self.admin.get("/api/docs")).status, 503)
+        self.assertFalse(self.store.ready)
+
+    async def test_owner_can_make_docs_private_across_wakes_and_other_edits(
+        self,
+    ):
+        await self.rpc()
+        features = {"publicDocs": False}
+        self.assertEqual(
+            (
+                await self.admin.post("/api/features", json=features, headers=HEADERS)
+            ).status,
+            200,
+        )
+        features = {"activity": False}
+        self.assertEqual(
+            (
+                await self.admin.post("/api/features", json=features, headers=HEADERS)
+            ).status,
+            200,
+        )
+        self.assertEqual((await self.admin.get("/api/docs")).status, 200)
+        reopened = Store(self.state, FEATURES)
+        self.addCleanup(reopened.db.close)
+        admin = await self.connect(admin_app(reopened, PLAN, self.config))
+        self.assertIn('id="signin"', await (await admin.get("/docs")).text())
+        self.assertEqual((await admin.get("/api/docs")).status, 401)
 
     async def test_owner_feature_preferences_survive_reload_and_preserve_protections(
         self,
@@ -1239,12 +1377,12 @@ class Controls(unittest.IsolatedAsyncioTestCase):
         await self.store.change({"tool": "echo", "limit": 0})
         self.assertEqual((await save()).status, 200)
         self.assertIn("data-no-activity", await (await self.admin.get("/")).text())
-        reopened = Store(self.state)
+        reopened = Store(self.state, FEATURES)
         self.addCleanup(reopened.db.close)
         admin = await self.connect(admin_app(reopened, PLAN, self.config))
         admin.session.headers["Cookie"] = self.admin.session.headers["Cookie"]
         self.assertIn("data-no-activity", await (await admin.get("/docs")).text())
-        self.assertEqual(reopened.features, features)
+        self.assertEqual(reopened.features, {**features, "publicDocs": True})
         self.assertEqual((await self.rpc("echo")).status, 403)
         self.assertEqual(self.store.overview()["events"], [])
         features["activity"] = 1

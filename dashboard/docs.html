@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>MCP documentation</title>
+    <link rel="stylesheet" href="/dashboard.css" />
+    <script type="module" src="/docs.js"></script>
+  </head>
+  <body class="console" data-public-docs>
+    <svg aria-hidden="true" class="sprite" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="3" />
+        <path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" />
+      </symbol>
+      <symbol id="search" viewBox="0 0 24 24">
+        <circle cx="10" cy="10" r="7" />
+        <path d="m15 15 6 6" />
+      </symbol>
+      <symbol id="prompt" viewBox="0 0 24 24">
+        <path
+          d="M5 3h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8l-5 3V5q0-2 2-2M7 8l3 3-3 3m6 0h4"
+        />
+      </symbol>
+      <symbol id="refresh" viewBox="0 0 24 24">
+        <path d="M20 10a8.5 8.5 0 1 0-.7 6M20 4v6h-6" />
+      </symbol>
+      <symbol id="close" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" />
+      </symbol>
+    </svg>
+    <header class="masthead">
+      <div class="container mast-inner">
+        <a class="brand" href="/docs" aria-label="MCP Box docs">
+          <svg viewBox="0 0 32 34" width="24" height="26" aria-hidden="true">
+            <path fill="#00bb83" d="M16 1 31 9 16 17 1 9Z" />
+            <path fill="#067752" d="m1 12 13.5 7.2V33L1 25.5Z" />
+            <path fill="#009a70" d="M31 12 17.5 19.2V33L31 25.5Z" /></svg
+          >MCP Box</a
+        >
+        <span class="meta">Documentation</span>
+      </div>
+    </header>
+    <main class="container workspace">
+      <div class="intro">
+        <div>
+          <h1 id="name">MCP server</h1>
+          <div class="meta">Streamable HTTP</div>
+        </div>
+        <div class="actions">
+          <button
+            id="reload"
+            aria-label="Refresh documentation"
+            title="Refresh documentation"
+          >
+            <svg class="i"><use href="#refresh" /></svg>Refresh
+          </button>
+          <button id="copy-agent" class="dark" disabled>
+            <svg class="i"><use href="#prompt" /></svg>Copy agent prompt
+          </button>
+        </div>
+      </div>
+      <div id="problem" role="alert" hidden></div>
+      <p id="loading-docs" role="status">Loading documentation…</p>
+      <section id="documentation" hidden>
+        <section class="panel connect">
+          <h2>Connect your MCP client</h2>
+          <p>
+            Add this URL as a remote MCP server in Claude Code, Codex or another
+            client that supports Streamable HTTP.
+          </p>
+          <div class="code-line">
+            <code id="endpoint"></code><button id="copy">Copy URL</button>
+          </div>
+          <p id="access-info"></p>
+        </section>
+        <section class="panel commands">
+          <h2>Agent setup prompt</h2>
+          <p>
+            Copy this prompt into your coding agent to set up the connection.
+          </p>
+          <pre id="agent-preview"></pre>
+        </section>
+        <section class="panel reference">
+          <div class="table-bar">
+            <div class="table-title">
+              <h2>Available tools</h2>
+              <span class="count" id="count"></span>
+            </div>
+            <div class="filters">
+              <label class="search"
+                ><svg class="i"><use href="#search" /></svg
+                ><input
+                  id="doc-filter"
+                  type="search"
+                  placeholder="Search tools"
+                  aria-label="Search documented tools"
+              /></label>
+              <button id="copy-markdown">Copy Markdown</button>
+              <button id="copy-json">Copy JSON</button>
+            </div>
+          </div>
+          <p id="description"></p>
+          <div id="tools"></div>
+          <p hidden id="docs-empty">No matching tools</p>
+        </section>
+      </section>
+    </main>
+    <dialog id="copy-fallback" aria-labelledby="copy-heading">
+      <div class="dialog-top">
+        <h2 id="copy-heading">Copy manually</h2>
+        <button id="close-copy" class="square" aria-label="Close">
+          <svg class="i"><use href="#close" /></svg>
+        </button>
+      </div>
+      <textarea id="copy-text" aria-label="Text to copy" readonly></textarea>
+    </dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

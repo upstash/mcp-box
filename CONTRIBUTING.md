@@ -12,22 +12,23 @@ The checks install dependencies and use local test servers. They need no Upstash
 
 ## Where to make changes
 
-| Directory         | Contents                                                                         |
-| ----------------- | -------------------------------------------------------------------------------- |
-| `src/`            | TypeScript CLI, source selection, build plans, startup scripts and Box lifecycle |
-| `dashboard/`      | Python gateway and discovery, HTML, CSS and JavaScript served from the Box       |
-| `test/`           | CLI and gateway tests, fixtures and live tests                                   |
-| `scripts/`        | Package verification and local dashboard preview                                 |
-| `redis/`          | Redis scripts for committing a deployment or rolling back a failed setup         |
-| `skills/mcp-box/` | Agent instructions distributed with the CLI                                      |
-| `docs/`           | Deployment, dashboard, troubleshooting and release guides                        |
+| Directory           | Contents                                                                         |
+| ------------------- | -------------------------------------------------------------------------------- |
+| `src/`              | TypeScript CLI, source selection, build plans, startup scripts and Box lifecycle |
+| `dashboard/`        | Python gateway and discovery, HTML, CSS and JavaScript served from the Box       |
+| `test/`             | CLI and gateway tests, fixtures and live tests                                   |
+| `scripts/`          | Package verification and local dashboard preview                                 |
+| `redis/`            | Redis scripts for committing a deployment or rolling back a failed setup         |
+| `skills/mcp-box/`   | Agent instructions distributed with the CLI                                      |
+| `examples/weather/` | Editable sample MCP offered in an empty directory                                |
+| `docs/`             | Deployment, dashboard, troubleshooting and release guides                        |
 
 ## Checks
 
 - `npm run lint` runs TypeScript and Prettier. `npm run lint:python` checks Python with Ruff.
 - `npm test` builds the CLI and runs Node tests with local fixtures.
-- `npm run test:dashboard` tests the gateway, discovery, policies, disconnect handling and Redis behavior using local services.
-- `npm run test:package` builds the npm archive, checks its contents and installs it into a temporary project. It verifies the installed CLI, dashboard assets, guide links and screenshots.
+- `npm run test:dashboard` tests the gateway, discovery, policies, disconnect handling and Redis behavior using local services. Run `npm run build` first to include the CLI-to-dashboard tests. These exercise the local gateway with simulated Box and Redis infrastructure.
+- `npm run test:package` builds the npm archive, checks its contents and installs it into a temporary project. It verifies the installed CLI, dashboard assets, documented commands and flags, relative links and screenshot files.
 - `npm run check` runs all of the above. Use `npm run build` to rebuild just the CLI.
 
 ## Browser checks

@@ -29,10 +29,10 @@ async function request<T>(suffix: string, body?: object) {
     await response.body?.cancel();
     if (response.status === 403)
       throw Error(
-        "Box access denied. Check your team and write permissions with mcp-box whoami.",
+        "Box access denied. Check your team and write permissions with npx @upstash/mcp-box whoami.",
       );
     throw new BoxError(
-      `Box request failed (HTTP ${response.status}). Check mcp-box whoami.`,
+      `Box request failed (HTTP ${response.status}). Check npx @upstash/mcp-box whoami.`,
       response.status,
     );
   }
@@ -123,7 +123,7 @@ export async function requireDeleted(
 ) {
   if (await isDeleted(id, auth)) return;
   throw Error(
-    "The original Box still exists. Use mcp-box redeploy to update it in place.",
+    "The original Box still exists. Use npx @upstash/mcp-box redeploy to update it in place.",
   );
 }
 type CreateOptions = Pick<

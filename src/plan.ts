@@ -1,9 +1,11 @@
 import { basename, dirname, join, resolve, relative } from "node:path";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { z } from "zod";
 import { upstashAuth } from "./login.js";
 import { pythonRecipe } from "./python.js";
+import { serverHints } from "./server-hints.js";
+import { ActionRequired } from "./diagnostics.js";
 import { providerOptions, type Provider } from "./provider.js";
 import {
   validateRegistration,
@@ -54,6 +56,7 @@ export interface Options extends RegistrationOptions {
   keepAlive?: boolean;
   dryRun?: boolean;
   interactive?: boolean;
+  detectProject?: boolean;
   browser?: boolean;
   dashboardRedis?: boolean;
   redisDb?: string;
@@ -62,6 +65,7 @@ export interface Options extends RegistrationOptions {
   rateLimits?: boolean;
   toolControls?: boolean;
   activity?: boolean;
+  publicDocs?: boolean;
   disableTool?: string[];
 }
 const serverConfig = z.object({
@@ -92,13 +96,13 @@ export function validName(name: string) {
 }
 export const reservedKeys = new Set([
   "UPSTASH_BOX_API_KEY",
-  "RESEND_API_KEY",
   "MCP_PROXY_AUTH_TOKEN",
 ]);
 // A project .env may also configure the CLI, its providers or the dashboard.
 // Server-specific copies of account credentials require an explicit env file.
 const localKeys = new Set([
   ...reservedKeys,
+  "RESEND_API_KEY",
   "UPSTASH_API_KEY",
   "UPSTASH_EMAIL",
   "UPSTASH_REDIS_REST_TOKEN",
@@ -128,6 +132,44 @@ export function requiresEnvFile(key: string) {
   );
 }
 
+// Only a private or server-authenticated deployment can wait for dashboard setup.
+export function projectSettings(
+  names: string[],
+  transport: string,
+  env: Record<string, string>,
+  deferred: boolean,
+) {
+  const managed = [
+    "MCP_BOX_ORIGIN",
+    "PATH",
+    ...(transport === "http" ? ["HOST", "PORT"] : []),
+  ];
+  const required = [...new Set(names)].filter((key) => !managed.includes(key));
+  const missing = required.filter(
+    (key) => !Object.hasOwn(env, key) || !env[key].trim(),
+  );
+  if (deferred) {
+    const reserved = missing.find(
+      (key) => reservedKeys.has(key) || key.startsWith("MCP_BOX_"),
+    );
+    if (reserved)
+      throw Error(
+        `${reserved} is reserved for deployment. Configure the server to use a separate credential name.`,
+      );
+    const explicit = missing.filter(requiresEnvFile);
+    if (explicit.length)
+      throw new ActionRequired(
+        `Use a dedicated --env-file for ${explicit.join(", ")}. These settings cannot be entered in the dashboard.`,
+        {
+          status: "needs-configuration",
+          action: "--env-file <file>",
+          missing: explicit,
+        },
+      );
+  }
+  return { required: deferred ? required : [], missing, deferred };
+}
+
 export function safeEnv(
   env: Record<string, string>,
   source: "config" | "env-file" = "config",
@@ -140,7 +182,7 @@ export function safeEnv(
       reservedKeys.has(k)
     )
       throw Error(
-        "Invalid or reserved environment key. Do not pass Box credentials to a server.",
+        `Invalid or reserved environment key ${JSON.stringify(k.slice(0, 128))}. Do not pass Box credentials to a server.`,
       );
     if (v.includes("\0")) throw Error("Invalid environment value");
   }
@@ -393,6 +435,7 @@ export async function plan(
     rateLimits: opts.rateLimits !== false,
     toolControls: opts.toolControls !== false,
     activity: opts.activity !== false,
+    publicDocs: opts.publicDocs !== false,
   };
   if (!features.rateLimits && opts.rateLimit)
     throw Error("--rate-limit conflicts with --no-rate-limits");
@@ -423,7 +466,9 @@ export async function plan(
   const warnings: string[] = [];
   if (opts.dryRun && !opts.interactive && dashboard.redisSource === "required")
     warnings.push(
-      "Choose --redis-db <id>, --create-redis or --dashboard-redis before deploying.",
+      upstashAuth() === "box-api-key"
+        ? "With UPSTASH_BOX_API_KEY, supply --dashboard-redis and dedicated Redis REST credentials."
+        : "Choose --redis-db <id>, --create-redis or --dashboard-redis before deploying.",
     );
   if (opts.createRedis && !opts.interactive)
     warnings.push(
@@ -437,6 +482,7 @@ export async function plan(
     build = opts.build;
   let name = "",
     python = false;
+  let hints: Awaited<ReturnType<typeof serverHints>> | undefined;
   let py: Awaited<ReturnType<typeof pythonRecipe>>;
   let automatic: ReturnType<typeof nodeManager> | undefined;
   if (input) {
@@ -451,6 +497,23 @@ export async function plan(
     warnings.push(...selection.warnings);
     if (!opts.subdir && !opts.start)
       source = await selectPackage(source, files);
+    if (
+      opts.detectProject &&
+      !opts.envFile &&
+      (await lstat(join(source.dir, ".env")).catch(() => undefined))?.isFile()
+    )
+      warnings.push(
+        "Skipped local .env. Use --env-file to send only the server settings you need.",
+      );
+    if (opts.detectProject && !opts.start) {
+      hints = await serverHints(source.dir);
+      if (source.subdir !== "." && !opts.subdir) {
+        // A root server.json may point to a workspace package.
+        const root = await serverHints(source.root);
+        hints.required.push(...root.required);
+        hints.transport ??= root.transport;
+      }
+    }
     const inferred = await recipe(source, opts, files, warnings);
     name = slug(source.name.replace(/-mcp$/, ""));
     py = inferred.py;
@@ -524,16 +587,22 @@ export async function plan(
     );
   }
   const listener = opts.start ? undefined : py?.listener;
+  const serverAuth =
+    opts.serverAuth ||
+    (hints?.serverAuth && !opts.public && opts.transport !== "stdio");
+  if (serverAuth && oauth)
+    throw Error("This MCP already handles OAuth. Omit --oauth.");
   const transport =
     opts.transport && opts.transport !== "auto"
       ? opts.transport
-      : opts.serverAuth ||
+      : serverAuth ||
           opts.path ||
+          (opts.detectProject && input && opts.port) ||
           /(?:^|\s)--transport(?:\s+|=)(?:http|streamable-http)(?:\s|$)/.test(
             opts.start ?? cmd.join(" "),
           )
         ? "http"
-        : (listener?.transport ?? "stdio");
+        : (hints?.transport ?? listener?.transport ?? "stdio");
   const port = Number(
     opts.port ?? (transport === "http" ? listener?.port : undefined) ?? 3000,
   );
@@ -546,12 +615,12 @@ export async function plan(
     (transport === "stdio" && path !== "/mcp")
   )
     throw Error("Use /mcp for stdio or a plain absolute path for HTTP");
-  if (opts.serverAuth && (opts.public || transport !== "http"))
+  if (serverAuth && (opts.public || transport !== "http"))
     throw Error(
       "--server-auth requires native HTTP and cannot be combined with --public",
     );
   if (
-    (opts.serverAuth || opts.public || oauth) &&
+    (serverAuth || opts.public || oauth) &&
     /^\/\.well-known(?:\/|$)/.test(path)
   )
     throw Error(
@@ -598,6 +667,25 @@ export async function plan(
     throw Error("Do not pass the Box management key to a server.");
   if (launch.some((a) => a.includes("\0")))
     throw Error("Invalid command argument");
+  const { required, missing, deferred } = projectSettings(
+    hints?.required ?? [],
+    transport,
+    env,
+    !oauth && !opts.public,
+  );
+  if (missing.length) {
+    const keys = missing.join(", ");
+    if (!deferred && !opts.dryRun)
+      throw new ActionRequired(
+        `Missing required settings: ${keys}. Supply them with --env-file.`,
+        { status: "needs-configuration", action: "--env-file <file>", missing },
+      );
+    warnings.push(
+      deferred
+        ? `Set ${keys} in the dashboard or pass --env-file. The endpoint stays offline until configured.`
+        : `Supply ${keys} with --env-file before deploying.`,
+    );
+  }
   const summary = {
     name: validName(opts.name ?? name),
     source: source ? "local" : opts.config ? "config" : "command",
@@ -616,7 +704,7 @@ export async function plan(
     path,
     auth: oauth
       ? "oauth"
-      : opts.serverAuth
+      : serverAuth
         ? "server"
         : opts.public
           ? "public"
@@ -632,6 +720,7 @@ export async function plan(
     fileCount: files.length,
     bytes,
     envKeys: Object.keys(env),
+    ...(missing.length ? { missing } : {}),
     build: !!build,
     ...(!opts.start && py?.entry && { entrypoint: py.entry }),
     ...(automatic && { packageManager: automatic.manager }),
@@ -641,7 +730,7 @@ export async function plan(
   };
   return {
     summary,
-    required: [] as string[],
+    required,
     customStart: !!opts.start,
     customBuild: opts.build !== undefined,
     excludedFiles: opts.excludedFiles,
@@ -650,7 +739,7 @@ export async function plan(
       summary.auth === "bearer" &&
       !path.startsWith("/.well-known/") &&
       !path.split("/").includes("."),
-    upstashAuth: upstashAuth(opts.interactive),
+    upstashAuth: upstashAuth(opts.interactive && !opts.dashboardRedis),
     excludedEnv:
       source && opts.envFile
         ? relative(source.root, resolve(opts.envFile))

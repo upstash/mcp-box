@@ -1,3 +1,4 @@
+import { dashboardLogin } from "./fixtures/dashboard.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { plan } from "../dist/plan.js";
@@ -164,6 +165,9 @@ test("dashboard dry-run previews options and never prints Redis credentials", ()
 test("dashboard assets are installed independently of the MCP command", async () => {
   const files = new Map();
   await installDashboard(async (k, v) => files.set(k, v), {
+    deploymentId: "dep_" + "1".repeat(32),
+    sessionId: "2".repeat(32),
+    admin: "https://admin.example.invalid",
     url: "https://example.invalid",
     redis: redisConfig("https://fixture.upstash.io", "never-upload-this"),
   });
@@ -175,6 +179,7 @@ test("dashboard assets are installed independently of the MCP command", async ()
     "dashboard_auth.py",
     "signin.html",
     "signin.js",
+    "docs.html",
     "docs.js",
     "redis_state.py",
     "discovery.py",
@@ -185,14 +190,14 @@ test("dashboard assets are installed independently of the MCP command", async ()
     "index.html",
   ])
     assert(files.get(file)?.length > 0);
-  assert.equal(files.size, 15);
+  assert.equal(files.size, 16);
   assert.doesNotMatch(
     files.get("dashboard.json"),
     /never-upload-this|attachHeaders/,
   );
 });
 
-test("dashboard and docs only use the verified CLI sign-in URL", async () => {
+test("dashboard and docs use the verified dashboard origin", async () => {
   const row = { id: "sample", labels: ["port-39780"] };
   const admin = {
     url: "https://dashboard.invalid",
@@ -227,12 +232,7 @@ test("dashboard and docs only use the verified CLI sign-in URL", async () => {
         token: "mcp-token",
         createdAt: 120,
         path: "/mcp",
-        dashboard: {
-          ...login,
-          name: "demo",
-          upstashAuth: "oauth",
-          redisUrl: "https://fixture.upstash.io",
-        },
+        dashboard: { ...dashboardLogin, ...login, upstashAuth: "oauth" },
       });
       assert.deepEqual(await dashboardAccess(row, box), { url: admin.url });
       const endpoint = await resolveEndpoint(row, box, false);
@@ -343,7 +343,6 @@ test("server authentication on another machine uses only non-secret deployment m
         const endpoint = await resolveEndpoint(row, box);
         assert.equal(endpoint.auth, "server");
         assert.equal(endpoint.url, "https://mcp.invalid" + path);
-        assert.equal(endpoint.hasDashboard, true);
         assert.equal(endpoint.token, undefined);
         const oauth = {
           provider: "workos",
@@ -414,6 +413,7 @@ test("dashboard OAuth resolution follows the verified preview and never forwards
           path: meta.path,
           createdAt: original.created_at,
           token: "local-credential",
+          dashboard: dashboardLogin,
           alternate: {
             port: provider.port,
             origin: provider.url,

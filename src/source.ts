@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import { createGzip } from "node:zlib";
 import ignore from "ignore";
 import { pack } from "tar-stream";
+import { ActionRequired } from "./diagnostics.js";
 
 export const credentialDirectory = () =>
   resolve(process.env.MCP_BOX_HOME || join(homedir(), ".mcp-box"));
@@ -136,7 +137,7 @@ async function gitSelection(root: string, warnings: string[]) {
 
 // Use package sources, never the developer's Git credentials or installed dependencies.
 const excluded =
-  /^(?:\.git|node_modules|__pycache__|\.venv|\.ssh|\.aws|\.gnupg|\.npmrc|\.pypirc|\.netrc|\.?mcp\.json|claude_desktop_config\.json|\.upstash-login\.json(?:\..*)?|\.claude(?:\.json)?|\.clerk|\.workos|\.mcp-box|.*\.env(?:\..*)?|\.DS_Store|id_rsa|id_ed25519|.*\.(?:pem|p12|key|pfx))$/i;
+  /^(?:\.git|node_modules|__pycache__|\.venv|\.ssh|\.aws|\.gnupg|\.npmrc|\.pypirc|\.netrc|\.?mcp\.json|claude_desktop_config\.json|\.upstash-login\.json(?:\..*)?|\.claude(?:\.json)?|\.clerk|\.workos|\.mcp-box|.*\.env(?:\..*)?|\.DS_Store|\.envrc|\.env-.*|\.git-credentials|(?:credentials|secrets|service-account)\.json|id_(?:rsa|dsa|ed25519|ecdsa)(?:_sk)?|.*\.(?:pem|p12|key|pfx))$/i;
 export async function sourceFiles(src: Source, skip: string[]) {
   const root = src.root;
   const physicalRoot = await realpath(root);
@@ -205,7 +206,14 @@ export async function sourceFiles(src: Source, skip: string[]) {
     }
   }
   await visit("", []);
-  if (!files.length) throw Error("No source files to upload");
+  if (!files.length)
+    throw new ActionRequired(
+      "No source files to upload. Provide a local MCP project, or run npx @upstash/mcp-box in an empty folder to try the weather sample.",
+      {
+        status: "needs-source",
+        action: "npx @upstash/mcp-box deploy <path> --json",
+      },
+    );
   return { files, bytes, warnings };
 }
 

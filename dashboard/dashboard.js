@@ -540,7 +540,10 @@ function renderTable() {
     !data.lastDiscovery &&
     data.serverAuth
   ) {
-    const code = node("code", "mcp-box tools " + data.name + " --login");
+    const code = node(
+      "code",
+      "npx @upstash/mcp-box tools " + data.name + " --login",
+    );
     $("empty").replaceChildren(
       node("strong", "Waiting for the first tool list"),
       node(
@@ -660,7 +663,7 @@ function render() {
   } else if (data.discoveryFailure) {
     $("problem").textContent =
       data.discoveryFailure.reason === "authentication"
-        ? `Run mcp-box tools ${data.name} --login, then refresh this page.`
+        ? `Run npx @upstash/mcp-box tools ${data.name} --login, then refresh this page.`
         : "Tool discovery failed at " +
           timestamp(data.discoveryFailure.seen) +
           ". " +
@@ -669,10 +672,9 @@ function render() {
             : "No complete list is available yet.");
   } else if (data.catalogWarning) {
     const retry = data.serverAuth
-      ? `Run mcp-box tools ${data.name} --login and reload this page.`
+      ? `Run npx @upstash/mcp-box tools ${data.name} --login and reload this page.`
       : "Refresh the dashboard to scan again.";
     const reason = {
-      "names-only": "The older saved list contains tool names only.",
       unavailable: "The saved tool list could not be loaded.",
       unsaved: "The current tool list could not be saved to Redis.",
     }[data.catalogWarning];
@@ -713,10 +715,12 @@ async function loadDocs() {
       cache: "no-store",
       signal: request.signal,
     });
-    if (response.status === 401) return location.reload();
     if (!response.ok) throw Error("Request failed");
     const docs = await response.json();
     if (request.signal.aborted) return;
+    // The public catalog doesn't carry dashboard roles or feature flags.
+    docs.isOwner = !document.body.hasAttribute("data-member");
+    docs.activityEnabled = !document.body.hasAttribute("data-no-activity");
     renderHeader(docs);
     renderDocs(docs, copy);
   } catch {
@@ -1004,7 +1008,7 @@ async function teamRequest(path, body) {
     const code = (await response.json().catch(() => ({}))).error;
     const message = {
       duplicate:
-        "That name is in use. Remove the old invitation to revoke access and issue a new link.",
+        "That name is in use. Choose New link next to the member to renew access.",
       full: "This team is full.",
       limited: "Invitation limit reached. Try again later.",
     }[code];
@@ -1100,7 +1104,21 @@ function memberList() {
           remove.disabled = false;
         }
       };
-      row.append(remove);
+      const renew = node("button", "New link", "revoke");
+      renew.setAttribute("aria-label", "New link for " + m.label);
+      renew.onclick = () => {
+        if (
+          window.confirm(
+            "Sign out " +
+              m.label +
+              " and replace their invitation with a new one-time link?",
+          )
+        )
+          issueInvite(m.label, true);
+      };
+      const actions = node("div", undefined, "member-actions");
+      actions.append(renew, remove);
+      row.append(actions);
     }
     $("members").append(row);
   }
@@ -1159,12 +1177,19 @@ $("invite").onsubmit = async (event) => {
     $("team-status").textContent = "Enter a name without the | character.";
     return;
   }
+  await issueInvite(label, false);
+};
+async function issueInvite(label, renew) {
   const button = $("invite").querySelector("button");
+  if (button.disabled) return;
   button.disabled = true;
   clearInvite();
   $("team-status").textContent = "Creating invitation…";
   try {
-    const result = await teamRequest("team/invite", { label });
+    const result = await teamRequest(
+      "team/invite",
+      renew ? { label, renew } : { label },
+    );
     if (view !== "/team") return;
     $("member-scope").value = "";
     $("member-filter").value = "";
@@ -1180,7 +1205,7 @@ $("invite").onsubmit = async (event) => {
   } finally {
     button.disabled = false;
   }
-};
+}
 $("logout").onclick = async () => {
   try {
     await teamRequest("logout", {});
@@ -1197,7 +1222,7 @@ let settings,
   loadingSettings = false,
   saving = false,
   statusTimer;
-const featureKeys = ["rateLimits", "activity", "toolControls"];
+const featureKeys = ["rateLimits", "activity", "toolControls", "publicDocs"];
 const statuses = {
   running: "Running",
   starting: "Starting",
@@ -1256,6 +1281,16 @@ for (const button of $("sections").children)
     section(button.dataset.view);
   };
 
+// Password inputs strip line breaks. Retain imported multiline values in
+// memory only until the user edits, clears or submits the field.
+const importedValues = new WeakMap();
+function fillVariable(field, value) {
+  importedValues.delete(field);
+  if (value.includes("\n")) {
+    importedValues.set(field, value);
+    field.value = "••••••••";
+  } else field.value = value;
+}
 function variable(key = "", value = "") {
   const row = node("div", undefined, "variable");
   const stored = settings.keys.includes(key);
@@ -1266,7 +1301,8 @@ function variable(key = "", value = "") {
   field.type = "password";
   field.autocomplete = "new-password";
   field.placeholder = stored ? "••••••••  ·  Saved" : "Enter value";
-  field.value = value;
+  fillVariable(field, value);
+  field.oninput = () => importedValues.delete(field);
   if (key) {
     row.dataset.key = key;
     field.id = "value-" + key;
@@ -1293,7 +1329,7 @@ function variable(key = "", value = "") {
   remove.type = "button";
   remove.onclick = () => {
     if (!stored && !required) return row.remove();
-    field.value = "";
+    fillVariable(field, "");
     if (!stored && !pending) return;
     field.disabled = row.classList.toggle("removed");
     remove.textContent = field.disabled ? "Undo" : "Remove";
@@ -1307,13 +1343,19 @@ function variable(key = "", value = "") {
   $("variables").append(row);
   return row;
 }
+function showFeatures() {
+  for (const key of featureKeys) {
+    const input = $(key);
+    input.defaultChecked = input.checked = data.features[key];
+  }
+}
 function showSettings() {
   $("variables").replaceChildren();
   const keys = new Set([...settings.required, ...settings.keys]);
   for (const key of keys) variable(key);
   if (!keys.size) variable();
   $("developer-key").hidden = !keys.has("UPSTASH_API_KEY");
-  for (const key of featureKeys) $(key).checked = data.features[key];
+  showFeatures();
   $("auth-current").textContent = data.serverAuth
     ? "This server manages its own sign-in."
     : data.oauth
@@ -1332,7 +1374,7 @@ function showSettings() {
   $("organization").value = data.oauth?.organization || "";
   $("resource").textContent = settings.oauthUrl || "";
   showProvider();
-  $("log-command").textContent = "mcp-box logs " + data.name;
+  $("log-command").textContent = "npx @upstash/mcp-box logs " + data.name;
   $("events").replaceChildren();
   for (const entry of settings.events) {
     const item = node("li");
@@ -1349,7 +1391,7 @@ function showProvider() {
     (provider === "clerk"
       ? "Use your Clerk Frontend API URL."
       : "Use your WorkOS AuthKit domain.") +
-    " You can also register after enabling OAuth with mcp-box register " +
+    " You can also register after enabling OAuth with npx @upstash/mcp-box register " +
     data.name +
     " on the deployment machine.";
 }
@@ -1401,12 +1443,14 @@ $("env-file").onchange = async () => {
         /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^#'"]*?))\s*(?:#.*)?$/,
       );
       if (!match || values.has(match[1])) throw Error();
-      const value = match[2] ?? match[3] ?? match[4];
-      if (!value) throw Error();
+      const value = match[2]?.replaceAll("\\n", "\n") ?? match[3] ?? match[4];
       values.set(match[1], value);
     }
     const blocked = [...values.keys()].filter(
-      (key) => settings.reserved.includes(key) || key.startsWith("MCP_BOX_"),
+      (key) =>
+        settings.reserved.includes(key) ||
+        key.startsWith("MCP_BOX_") ||
+        !values.get(key).trim(),
     );
     for (const key of blocked) values.delete(key);
     for (const [key, value] of values) {
@@ -1416,20 +1460,20 @@ $("env-file").onchange = async () => {
       if (!row) variable(key, value);
       else {
         if (row.classList.contains("removed")) row.lastChild.click();
-        row.querySelector("input[type=password]").value = value;
+        fillVariable(row.querySelector("input[type=password]"), value);
       }
     }
     $("developer-key").hidden &&= !values.has("UPSTASH_API_KEY");
     settingsMessage(
       blocked.length
-        ? "Skipped reserved variables · " +
+        ? "Skipped empty or reserved variables · " +
             blocked.join(", ") +
             ". Review remaining names before saving."
         : "Review the imported names before saving. Remove any personal or deployment credentials.",
     );
   } catch {
     settingsMessage(
-      "Use a file under 256 KiB with one unique, nonempty NAME=value per line.",
+      "Use a file under 256 KiB with one unique NAME=value per line.",
     );
   }
 };
@@ -1443,6 +1487,7 @@ async function applySettings(patch, message) {
   try {
     if (patch.features) {
       data = await teamRequest("features", patch.features);
+      showFeatures();
       render();
     } else {
       settings = await teamRequest("settings", {
@@ -1483,7 +1528,8 @@ $("environment").onsubmit = (event) => {
   const changes = Object.create(null);
   for (const row of $("variables").children) {
     const key = row.dataset.key || row.firstChild.value.trim();
-    const value = row.querySelector("input[type=password]").value;
+    const field = row.querySelector("input[type=password]");
+    const value = importedValues.get(field) ?? field.value;
     const remove = row.classList.contains("removed");
     if (!value && !remove && (!key || settings.keys.includes(key))) continue;
     if (
@@ -1526,11 +1572,13 @@ $("environment").onsubmit = (event) => {
 };
 $("features").onsubmit = (event) => {
   event.preventDefault();
+  const changes = featureKeys.filter(
+    (key) => $(key).checked !== $(key).defaultChecked,
+  );
+  if (!changes.length) return notify("No feature changes");
   applySettings(
     {
-      features: Object.fromEntries(
-        featureKeys.map((key) => [key, $(key).checked]),
-      ),
+      features: Object.fromEntries(changes.map((key) => [key, $(key).checked])),
     },
     "Features updated",
   );

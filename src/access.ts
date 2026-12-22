@@ -34,28 +34,20 @@ const stored = z.object({
   subdir: z.string().optional(),
   excludedEnv: z.string().optional(),
   excludedFiles: z.array(z.string()).optional(),
-  dashboard: z
-    .object({
-      url: z.string().url(),
-      createdAt: z.number(),
-      auth: z.literal("cli"),
-      name: z.string(),
-      upstashAuth: z.enum(["oauth", "box-api-key"]),
-      redisUrl: z.string().url(),
-      deploymentId: z
-        .string()
-        .regex(/^dep_[0-9a-f]{32}$/)
-        .optional(),
-      sessionId: z
-        .string()
-        .regex(/^[0-9a-f]{32}$/)
-        .optional(),
-      redisId: z
-        .string()
-        .regex(/^[a-zA-Z0-9_-]{1,100}$/)
-        .optional(),
-    })
-    .optional(),
+  dashboard: z.object({
+    url: z.string().url(),
+    createdAt: z.number(),
+    auth: z.literal("cli"),
+    name: z.string(),
+    upstashAuth: z.enum(["oauth", "box-api-key"]),
+    redisUrl: z.string().url(),
+    deploymentId: z.string().regex(/^dep_[0-9a-f]{32}$/),
+    sessionId: z.string().regex(/^[0-9a-f]{32}$/),
+    redisId: z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,100}$/)
+      .optional(),
+  }),
 });
 export type Credentials = z.infer<typeof stored>;
 export type Endpoint = {
@@ -63,8 +55,6 @@ export type Endpoint = {
   token?: string;
   auth?: string;
   oauth?: Provider;
-  dashboardUrl?: string;
-  hasDashboard?: boolean;
 };
 
 function filename(id: string) {
@@ -93,7 +83,7 @@ export async function load(id: string) {
 }
 // The wizard can use a browser login even if the shell has a CI key.
 // Select the original account mode before any Box lookup.
-export async function dashboardByName(name: string) {
+export async function savedDashboards() {
   const files = await readdir(directory()).catch((e: NodeJS.ErrnoException) => {
     if (e.code === "ENOENT") return [];
     throw e;
@@ -103,9 +93,14 @@ export async function dashboardByName(name: string) {
     if (!/^[a-zA-Z0-9_-]+\.json$/.test(file)) continue;
     const id = file.slice(0, -5);
     const login = (await load(id).catch(() => undefined))?.dashboard;
-    if (!login || login.name !== name) continue;
-    matches.push({ id, login });
+    if (login) matches.push({ id, login });
   }
+  return matches;
+}
+export async function dashboardByName(name: string) {
+  const matches = (await savedDashboards()).filter(
+    ({ login }) => login.name === name,
+  );
   if (matches.length < 2) return matches[0];
   // Keep local recovery data. A missing list entry or an auth error is
   // insufficient evidence to discard a candidate and target another account.
@@ -115,7 +110,7 @@ export async function dashboardByName(name: string) {
   }
   if (live.length === 0)
     throw Error(
-      "All saved Boxes for this deployment were deleted. Use mcp-box restore.",
+      "All saved Boxes for this deployment were deleted. Use npx @upstash/mcp-box restore.",
     );
   if (live.length > 1)
     throw Error(

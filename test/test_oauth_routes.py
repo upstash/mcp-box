@@ -38,7 +38,15 @@ class OAuthRoutes(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         client = ClientSession(cookie_jar=DummyCookieJar())
         self.addAsyncCleanup(client.close)
-        store = Store(None)
+        store = Store(
+            None,
+            {
+                "rateLimits": True,
+                "toolControls": True,
+                "activity": True,
+                "publicDocs": True,
+            },
+        )
         self.addCleanup(store.db.close)
         plan = {
             "transport": "http",

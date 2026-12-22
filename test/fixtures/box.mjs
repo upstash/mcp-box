@@ -263,16 +263,7 @@ globalThis.fetch = async (endpoint, options) => {
     if (payload[0] === "DBSIZE") return Response.json({ result: 0 });
     if (payload[0] === "SET") return Response.json({ result: "OK" });
     if (payload[0] === "EVAL") return Response.json({ result: 1 });
-    if (mode === "oauth-cross" && payload[0] === "HSETNX")
-      trace("unexpected owner initialization");
-    if (
-      payload[0] !== "HSETNX" ||
-      payload[1] !== "mcp-box:{box_123}:owner" ||
-      payload[2] !== "owner" ||
-      !/^[0-9a-f]{64}$/.test(payload[3])
-    )
-      throw Error("Invalid owner record");
-    return Response.json({ result: 1 });
+    throw Error("Unexpected Redis command " + payload[0]);
   }
   if (new URL(endpoint).origin === alternate) {
     if (options.headers.Authorization)
@@ -282,6 +273,8 @@ globalThis.fetch = async (endpoint, options) => {
   if (new URL(endpoint).origin === admin) {
     if (new URL(endpoint).pathname === "/api/overview")
       return new Response(null, { status: 401 });
+    if (new URL(endpoint).pathname === "/docs")
+      return new Response("<body data-public-docs></body>");
     return new Response('<main id="signin"></main>');
   }
   if (new URL(endpoint).origin !== url)

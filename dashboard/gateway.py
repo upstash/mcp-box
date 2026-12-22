@@ -75,15 +75,12 @@ return 0
 class Store:
     """Process-local view. Session, profile and event rows never leave RAM."""
 
-    def __init__(self, state, features=None):
-        self.features = {
-            "rateLimits": True,
-            "toolControls": True,
-            "activity": True,
-            **(features or {}),
-        }
+    def __init__(self, state, features):
+        self.validate_features(features)
+        self.features = features.copy()
         self.state = state
         self.ready = False
+        self.writes = set()
         self.catalog_warning = None
         self.lock = asyncio.Lock()
         self.db = sqlite3.connect(":memory:")
@@ -159,8 +156,8 @@ class Store:
                     # Restore only display metadata. Access rules come from policy,
                     # including for tools that already have a disabled/limit row.
                     if catalog is not None and self.revision == 0:
-                        seen, rows, legacy = catalog
-                        self.catalog_warning = "names-only" if legacy and rows else None
+                        seen, rows = catalog
+                        self.catalog_warning = None
                         self.db.execute("DELETE FROM catalogs WHERE scope='snapshot'")
                         self.db.execute(
                             "INSERT INTO catalogs VALUES('snapshot',0,?,'snapshot')",
@@ -262,22 +259,28 @@ class Store:
         }
         return [tool for tool in tools if tool["name"] not in disabled]
 
-    def validate_features(self, features):
+    @staticmethod
+    def validate_features(features):
         if (
             not isinstance(features, dict)
-            or features.keys() != self.features.keys()
+            or features.keys()
+            != {"activity", "toolControls", "rateLimits", "publicDocs"}
             or any(type(v) is not bool for v in features.values())
         ):
             raise ValueError("Invalid features")
 
-    async def set_features(self, features):
-        try:
-            self.validate_features(features)
-        except ValueError:
-            raise web.HTTPBadRequest() from None
+    async def set_features(self, changes):
+        if not isinstance(changes, dict) or not changes:
+            raise web.HTTPBadRequest()
         async with self.lock:
             if not self.ready:
                 raise web.HTTPServiceUnavailable()
+            # Merge only edits so concurrent changes, including docs privacy, survive.
+            features = {**self.features, **changes}
+            try:
+                self.validate_features(features)
+            except ValueError:
+                raise web.HTTPBadRequest() from None
             # An owner must clear active limits explicitly before disabling them.
             if (
                 not features["rateLimits"]
@@ -338,7 +341,7 @@ class Store:
                 "UPDATE tools SET enabled=?, rpm=? WHERE name=?", (enabled, rpm, name)
             )
 
-    async def record(self, name, outcome, elapsed):
+    async def record(self, name, outcome, elapsed, *, background=False):
         if not self.features["activity"]:
             return
         now = int(time.time())
@@ -359,10 +362,23 @@ class Store:
                 (now - 86400,),
             )
 
-        try:
-            await self.state.record(name, outcome, elapsed, hour)
-        except redis_state.FAILURES:
-            pass  # Never retry an increment that may already have committed.
+        async def persist():
+            try:
+                await self.state.record(name, outcome, elapsed, hour)
+            except redis_state.FAILURES:
+                pass  # Never retry an increment that may already have committed.
+
+        if not background:
+            await persist()
+        elif len(self.writes) < 32:
+            # Keep remote metrics best-effort and bounded during a Redis outage.
+            task = asyncio.create_task(persist())
+            self.writes.add(task)
+            task.add_done_callback(self.writes.discard)
+
+    async def drain(self):
+        if self.writes:
+            await asyncio.gather(*self.writes, return_exceptions=True)
 
     def overview(self):
         now = int(time.time())
@@ -427,7 +443,7 @@ async def admin_headers(request, handler):
 
 
 def admin_app(store, plan, config, supervisor=None):
-    auth = dashboard_auth.DashboardAuth(store.state, config["admin"])
+    auth = dashboard_auth.DashboardAuth(store, config["admin"])
     app = web.Application(middlewares=[admin_headers, auth.guard], client_max_size=4096)
     auth.register(app)
     shell = (ROOT / "index.html").read_text(encoding="utf-8")
@@ -472,18 +488,29 @@ def admin_app(store, plan, config, supervisor=None):
     async def docs(request):
         if not await store.restore():
             raise web.HTTPServiceUnavailable()
-        tools = []
-        overview = store.overview()
-        for item in overview["tools"]:
-            if item["enabled"]:
-                tools.append(
-                    {
-                        "name": item["name"],
-                        "description": item["description"],
-                        "inputs": json.loads(store.tool(item["name"])["inputs"]),
-                        "limit": item["rpm"],
-                    }
-                )
+        if not store.features["publicDocs"] and await auth.role(request) not in (1, 2):
+            raise web.HTTPUnauthorized()
+        # Select just the latest enabled catalog, never
+        # the dashboard overview, client history, runtime settings or credentials.
+        latest = store.db.execute(
+            "SELECT scope,seen,source FROM catalogs ORDER BY revision DESC LIMIT 1"
+        ).fetchone()
+        tools = [
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "inputs": json.loads(item["inputs"]),
+                "limit": item["rpm"],
+            }
+            for item in store.db.execute(
+                """SELECT t.name, t.description, t.inputs, t.rpm
+                FROM tools t JOIN members m ON t.name=m.name
+                WHERE m.scope=? AND t.enabled=1 AND t.name!=''
+                ORDER BY t.name COLLATE NOCASE""",
+                (latest["scope"] if latest else None,),
+            )
+        ]
+        provider = (plan.get("oauth") or {}).get("provider")
         return web.json_response(
             {
                 "name": plan["name"],
@@ -491,15 +518,13 @@ def admin_app(store, plan, config, supervisor=None):
                 "auth": "server"
                 if config.get("serverAuth")
                 else plan.get("auth", "bearer"),
-                "oauth": plan.get("oauth"),
+                "oauth": {"provider": provider} if provider else None,
                 "tools": tools,
-                "status": supervisor.status() if supervisor else "running",
-                "isOwner": request[dashboard_auth.OWNER],
-                "activityEnabled": store.features["activity"],
-                "transport": plan["transport"],
-                "runtime": plan["runtime"],
-                "lastDiscovery": overview["lastDiscovery"],
-                "snapshot": overview["discoverySource"] == "snapshot",
+                "status": "unavailable"
+                if supervisor and supervisor.status() != "running"
+                else "running",
+                "lastDiscovery": latest["seen"] if latest else None,
+                "snapshot": bool(latest and latest["source"] == "snapshot"),
                 "catalogWarning": store.catalog_warning,
                 "limit": store.tool("")["rpm"],
             }
@@ -826,7 +851,7 @@ class Gateway:
         return self.store.state.prefix + f"limit:{minute}"
 
     async def refund(self, label, minute):
-        if not self.store.features["rateLimits"]:
+        if minute is None:
             return
         try:
             await self.store.state.execute(
@@ -839,9 +864,9 @@ class Gateway:
     async def authorize(self, name, rpc, row, minute):
         server = self.store.tool("")
         if row and not row["enabled"]:
-            await self.store.record(name, "disabled", 0)
+            await self.store.record(name, "disabled", 0, background=True)
             return rpc_error(rpc, 403, -32003, "This tool is disabled")
-        if not self.store.features["rateLimits"]:
+        if minute is None:
             return None
         # Never create unbounded metric series from client-supplied names.
         label = name if row else ""
@@ -867,10 +892,10 @@ class Gateway:
                 await self.refund(label, minute)
             if not self.store.ready:
                 return rpc_error(rpc, 503, -32005, "Policy unavailable")
-            await self.store.record(name, "disabled", 0)
+            await self.store.record(name, "disabled", 0, background=True)
             return rpc_error(rpc, 403, -32003, "This tool is disabled")
         if not allowed:
-            await self.store.record(label, "limited", 0)
+            await self.store.record(label, "limited", 0, background=True)
             return rpc_error(
                 rpc,
                 429,
@@ -939,7 +964,10 @@ class Gateway:
             if not discovery.valid_name(name):
                 return rpc_error(rpc, 400, -32602, "Invalid tool name")
             row = self.store.tool(name)
-            minute = int(time.time()) // 60
+            limited = self.store.features["rateLimits"] and (
+                self.store.tool("")["rpm"] or (row and row["rpm"])
+            )
+            minute = int(time.time()) // 60 if limited else None
             denied = await self.authorize(name, rpc, row, minute)
             if denied is not None:
                 return denied
@@ -1080,7 +1108,10 @@ class Gateway:
                 self.store.fail_scan(scan)
             if tool is not None:
                 await self.store.record(
-                    tool, outcome, round((time.monotonic() - start) * 1000)
+                    tool,
+                    outcome,
+                    round((time.monotonic() - start) * 1000),
+                    background=True,
                 )
 
 
@@ -1105,9 +1136,7 @@ async def main():
     # Only deployment may initialize a policy. Wake must never recreate a lost policy.
     if sys.argv[1:] == ["--check-restore"]:
         async with ClientSession(cookie_jar=DummyCookieJar()) as client:
-            store = Store(
-                redis_state.RedisState(client, config), options.get("features")
-            )
+            store = Store(redis_state.RedisState(client, config), options["features"])
             try:
                 if not await store.restore():
                     raise SystemExit("Could not restore the existing dashboard policy")
@@ -1134,7 +1163,7 @@ async def main():
             cookie_jar=DummyCookieJar(),
         ) as streams,
     ):
-        store = Store(redis_state.RedisState(client, config), options.get("features"))
+        store = Store(redis_state.RedisState(client, config), options["features"])
         supervisor = runtime.Runtime(
             ROOT,
             sys.argv[1:],
@@ -1155,6 +1184,7 @@ async def main():
         finally:
             await admin.cleanup()
             await supervisor.close()
+            await store.drain()
             store.db.close()
 
 

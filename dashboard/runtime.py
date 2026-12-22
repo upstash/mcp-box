@@ -23,7 +23,6 @@ RESERVED = {
     "PATH",
     "UPSTASH_BOX_API_KEY",
     "MCP_PROXY_AUTH_TOKEN",
-    "RESEND_API_KEY",
     "UPSTASH_REDIS_REST_TOKEN",
     "UPSTASH_REDIS_REST_URL",
     "WORKOS_API_KEY",
@@ -37,6 +36,8 @@ RESERVED = {
     "NODE_OPTIONS",
 }
 NAME = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}")
+RESTART_DELAYS = (1, 2, 4, 8, 16)
+STABLE_SECONDS = 60
 
 
 def write_private(path, data):
@@ -111,6 +112,8 @@ class Runtime:
         self.state = "starting"
         self.runners = []
         self.child = self.task = self.watcher = None
+        self.retries = 0
+        self.closing = False
         self.refresh = None
         self.save_runtime = None
         self.lock = asyncio.Lock()
@@ -282,6 +285,7 @@ class Runtime:
             self.child = None
 
     async def close(self):
+        self.closing = True
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -293,11 +297,35 @@ class Runtime:
             self.runners.pop()
         await self.stop_child()
 
-    async def monitor(self, child):
+    async def monitor(self, child, started):
         await child.wait()
-        if self.child is child and self.state == "running":
-            self.state = "failed"
-            self.log("Server stopped unexpectedly. Check the server log and restart.")
+        if self.closing or self.child is not child or self.state != "running":
+            return
+        self.watcher = None
+        if time.monotonic() - started >= STABLE_SECONDS:
+            self.retries = 0
+        self.state = "starting"
+        self.task = asyncio.create_task(self.recover())
+
+    async def recover(self):
+        # Keep dashboard access and the existing listener's 503 response during
+        # backoff. A child that starts and dies immediately uses the same budget.
+        while self.retries < len(RESTART_DELAYS):
+            delay = RESTART_DELAYS[self.retries]
+            self.retries += 1
+            self.state = "starting"
+            self.log(
+                f"Server stopped unexpectedly. Restarting in {delay}s ({self.retries}/{len(RESTART_DELAYS)})."
+            )
+            await asyncio.sleep(delay)
+            if self.closing:
+                return
+            await self.restart(initial=True, recovery=True)
+            if self.state != "failed":
+                return
+        self.state = "failed"
+        self.log("Automatic retries exhausted. Check the logs and restart in Settings.")
+        await self.stop_child()
 
     async def prepare(self):
         self.log("Starting MCP server")
@@ -338,8 +366,10 @@ class Runtime:
             raise web.HTTPServiceUnavailable()
         return await handler(request)
 
-    async def restart(self, initial=False):
+    async def restart(self, initial=False, recovery=False):
         async with self.lock:
+            if not recovery:
+                self.retries = 0
             self.state = "starting"
             await self.cleanup()
             app = None
@@ -396,7 +426,7 @@ class Runtime:
                 return
             self.state = "running"
             self.log("MCP server started")
-            self.watcher = asyncio.create_task(self.monitor(self.child))
+            started = time.monotonic()
             if not initial and not self.config.get("serverAuth") and self.refresh:
                 try:
                     await self.refresh()
@@ -404,3 +434,4 @@ class Runtime:
                 except web.HTTPException:
                     (self.root / "discovery-failed").touch()
                     self.log("Tool discovery failed. Check the server and try Refresh.")
+            self.watcher = asyncio.create_task(self.monitor(self.child, started))
