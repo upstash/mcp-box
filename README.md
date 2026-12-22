@@ -6,7 +6,7 @@ Deploy a local MCP server to an HTTPS endpoint with a private dashboard and sear
 
 ## Deploy
 
-Open a terminal in your MCP project. You'll need Node.js 22.13 or later and npm, even for [Python servers](docs/deployment.md#python-projects).
+Open a terminal in your MCP project. You'll need Node.js 22.13 or later and npm.
 
 ```sh
 npx @upstash/mcp-box deploy
