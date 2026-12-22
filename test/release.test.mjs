@@ -1,3 +1,4 @@
+import { dashboardLogin } from "./fixtures/dashboard.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -231,6 +232,7 @@ test("logs filters unlabelled saved tokens and credentials in both output modes"
         path: "/mcp",
         createdAt: 123,
         token: "fixture-preview-token",
+        dashboard: dashboardLogin,
       }),
     );
     for (const args of [[], ["--json"]]) {
@@ -477,7 +479,7 @@ test("automatic registration happens after the protected MCP checks and retry re
       else assert.match(data.setup.join(" "), /WorkOS Connect/);
     } else {
       assert.equal(data.status, "needs-registration");
-      assert.equal(data.retry, "mcp-box register demo1");
+      assert.equal(data.retry, "npx @upstash/mcp-box register demo1");
       assert.match(data.error, /403/);
     }
   }
@@ -514,8 +516,7 @@ test("provider deployments protect both transports and print registration steps 
   );
   assert.match(human.stdout, /MCP server.*\nDashboard.*\nDocs/);
   assert.match(human.stdout, /\/mcp in this client\. Guide me through OAuth/);
-  assert.match(human.stdout, /mcp-box --json test /);
-  assert.doesNotMatch(human.stdout, /mcp-box --json tools /);
+  assert.doesNotMatch(human.stdout, /mcp-box --json/);
 });
 
 test("failed gateway or issuer checks remove only the new deployment", async () => {
@@ -633,7 +634,7 @@ test("DEBUG=1 leaves deployment URLs, IDs, versions and connection instructions 
   assert.doesNotMatch(result.stdout, /provider-value/);
   assert.match(
     result.stderr,
-    /Creating Box for demo1.*Installing the MCP gateway.*Setting up dashboard and docs sign-in.*Starting the MCP server.*Verifying dashboard and docs sign-in.*Checking Redis access.*discovering tools.*Deployment complete/s,
+    /Creating Box for demo1.*Installing the MCP gateway.*Setting up dashboard sign-in and tool docs.*Starting the MCP server.*Verifying dashboard sign-in and tool docs.*Checking Redis access.*discovering tools.*Deployment complete/s,
   );
   assert.doesNotMatch(
     result.stderr,
@@ -681,18 +682,21 @@ test("the client prompt follows actual access and skips incomplete registration"
     /No authentication is required\. Then list its tools without calling them\./,
   );
   assert.doesNotMatch(open.stdout, /Bearer|OAuth|\.mcp-box\//);
-  assert.match(
+  assert.doesNotMatch(
     open.stdout,
-    /mcp-box --json inspect demo1\nmcp-box --json test demo1\nmcp-box --json tools demo1/,
+    /mcp-box --json|Deployment ID|Redis ID|Box ID/,
   );
   const pending = await simulate("oauth-provider-denied", false);
   assert.equal(pending.status, 1);
-  assert.match(pending.stderr, /Retry with mcp-box register demo1/);
+  assert.match(
+    pending.stderr,
+    /Retry with npx @upstash\/mcp-box register demo1/,
+  );
   assert.match(pending.stdout, /Deployed · registration required/);
   assert.doesNotMatch(pending.stderr, /Deployment complete/);
   assert.doesNotMatch(
     pending.stdout + pending.stderr,
-    /Paste into|mcp-box connect/,
+    /Paste into|npx @upstash\/mcp-box connect/,
   );
 });
 
@@ -908,7 +912,7 @@ test("unprotected or incompatible server-auth deployments fail and roll back", a
   }
 });
 
-test("dashboard and docs print a secret only with an explicit --link", async () =>
+test("only dashboard --link prints a private one-time URL, docs always uses a public URL", async () =>
   withTemp(async (dir) => {
     const url = "https://admin.example.invalid";
     const redisUrl = "https://fixture.upstash.io";
@@ -918,39 +922,33 @@ test("dashboard and docs print a secret only with an explicit --link", async () 
         origin: "https://abc123.example.invalid",
         path: "/rpc",
         createdAt: 123,
-        dashboard: {
-          auth: "cli",
-          name: "demo1",
-          url,
-          createdAt: 123,
-          redisUrl,
-          upstashAuth: "box-api-key",
-        },
+        dashboard: { ...dashboardLogin, name: "demo1", url, redisUrl },
       }),
     );
-    const run = (view, ...flags) =>
-      execFileSync(
-        process.execPath,
-        ["--import", fixture, cli, view, "demo1", ...flags],
-        {
-          encoding: "utf8",
-          env: {
-            PATH: process.env.PATH,
-            MCP_BOX_HOME: dir,
-            UPSTASH_BOX_API_KEY: "offline",
-            UPSTASH_REDIS_REST_URL: redisUrl,
-            UPSTASH_REDIS_REST_TOKEN: "never-upload-this",
-            FIXTURE_MODE: "dashboard-link",
-          },
+    const run = (...args) =>
+      execFileSync(process.execPath, ["--import", fixture, cli, ...args], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          MCP_BOX_HOME: dir,
+          UPSTASH_BOX_API_KEY: "offline",
+          UPSTASH_REDIS_REST_URL: redisUrl,
+          UPSTASH_REDIS_REST_TOKEN: "never-upload-this",
+          FIXTURE_MODE: "dashboard-link",
         },
-      ).trim();
+      }).trim();
     for (const view of ["dashboard", "docs"]) {
       const permanent = url + (view === "docs" ? "/docs" : "");
       assert.equal(run(view), permanent);
+      assert.equal(run(view, "demo1"), permanent);
       assert.deepEqual(JSON.parse(run(view, "--no-open", "--json")), {
         url: permanent,
       });
       const link = JSON.parse(run(view, "--link", "--json"));
+      if (view === "docs") {
+        assert.deepEqual(link, { url: permanent });
+        continue;
+      }
       assert.equal(link.expiresIn, 60);
       const target = new URL(link.url);
       assert.equal(target.origin + target.pathname, url + "/login");
@@ -1146,23 +1144,32 @@ test("sleep test rechecks status after endpoint metadata wakes a paused box", as
       pauses++;
     },
   };
-  t.mock.method(
-    globalThis,
-    "fetch",
-    async () =>
-      new Response(null, {
+  const url = "https://example.invalid/mcp";
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (target) => {
+    requests.push(target);
+    if (target === url)
+      return new Response(null, {
         status: 401,
         headers: { "www-authenticate": "Bearer" },
-      }),
-  );
+      });
+    return Response.json({
+      resource: url,
+      authorization_servers: ["https://issuer.invalid"],
+    });
+  });
   const result = await check(
     { status: "paused", name: "mcp-box-demo" },
     box,
-    { auth: "server", url: "https://example.invalid/mcp" },
+    { auth: "server", url },
     true,
   );
   assert.equal(result.status, "needs-authentication");
   assert.equal(pauses, 1);
+  assert.deepEqual(requests, [
+    url,
+    "https://example.invalid/.well-known/oauth-protected-resource/mcp",
+  ]);
 });
 
 test("all endpoint and lifecycle commands honor the saved login and reject a replaced ID", async () =>
@@ -1183,12 +1190,12 @@ test("all endpoint and lifecycle commands honor the saved login and reject a rep
         path: "/mcp",
         createdAt: 1,
         dashboard: {
+          ...dashboardLogin,
           name: "demo1",
+          upstashAuth: "oauth",
           url: "https://admin.invalid",
           createdAt: 2,
-          auth: "cli",
           redisUrl: "https://redis.invalid",
-          upstashAuth: "oauth",
         },
       }),
     );

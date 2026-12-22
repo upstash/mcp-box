@@ -25,7 +25,7 @@ export class LoginRequired extends Error {}
 class InvalidClient extends LoginRequired {}
 const signIn = () =>
   new LoginRequired(
-    `Run mcp-box login to sign in to Upstash. For automation set UPSTASH_BOX_API_KEY locally. ${boxKeyGuide}`,
+    `Run npx @upstash/mcp-box login to sign in to Upstash. For automation set UPSTASH_BOX_API_KEY locally. ${boxKeyGuide}`,
   );
 
 async function readSession() {
@@ -36,7 +36,9 @@ async function readSession() {
     protect(data.access, data.refresh);
     return data;
   } catch {
-    throw Error("Invalid saved login. Run mcp-box logout and sign in again.");
+    throw Error(
+      "Invalid saved login. Run npx @upstash/mcp-box logout and sign in again.",
+    );
   }
 }
 async function saveSession(data: Session) {
@@ -102,7 +104,9 @@ async function exchange(client: string, params: Record<string, string>) {
       1000 * (typeof t.expires_in === "number" ? t.expires_in : 3600),
   });
   if (!parsed.success)
-    throw Error("Incomplete OAuth response. Run mcp-box login again.");
+    throw Error(
+      "Incomplete OAuth response. Run npx @upstash/mcp-box login again.",
+    );
   protect(parsed.data.access, parsed.data.refresh);
   return parsed.data;
 }
@@ -147,7 +151,7 @@ export async function upstashRequest(
   if (response.status === 401) throw signIn();
   if (response.status === 403)
     throw Error(
-      "Upstash access denied. Run mcp-box login and check the account and permissions.",
+      "Upstash access denied. Run npx @upstash/mcp-box login and check the account and permissions.",
     );
   return response;
 }

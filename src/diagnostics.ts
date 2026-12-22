@@ -1,5 +1,25 @@
 import { stripVTControlCharacters, toUSVString } from "node:util";
 
+// Stable recovery hints for callers that cannot answer terminal prompts.
+export class ActionRequired extends Error {
+  constructor(
+    message: string,
+    readonly details: {
+      status:
+        | "needs-selection"
+        | "needs-configuration"
+        | "needs-source"
+        | "needs-restore";
+      fresh?: string;
+      action: string;
+      deployments?: string[];
+      missing?: string[];
+    },
+  ) {
+    super(message);
+  }
+}
+
 export const boxKeyGuide =
   "https://upstash.com/docs/box/overall/quickstart#1-get-your-api-key";
 export const redisCredentialsGuide =

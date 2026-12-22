@@ -101,9 +101,8 @@ test("config → authenticated stdio gateway → pause, wake and read persisted 
     }),
   );
   const result = await deploy("--config", config, "--server", "memory");
-  const headers = await dashboardSession(result, cli);
   const docs = async () =>
-    await (await fetch(result.dashboardUrl + "/api/docs", { headers })).json();
+    await (await fetch(result.dashboardUrl + "/api/docs")).json();
   const catalog = await docs();
   assert.ok(catalog.tools.some((t) => t.description && t.inputs.length));
   await cli("pause", name);
@@ -158,7 +157,7 @@ test("current directory → native HTTP with custom port, env file and endpoint"
   assert.ok((await cli("logs", name)).lines.includes("Fixture ready"));
 });
 
-test("restore → new private URLs, existing policy, invalidated sessions and working wake", async (t) => {
+test("restore → private docs, saved policy and rotated sessions survive wake", async (t) => {
   const { cwd, cli, name, deploy, restore } = await trial(t);
   await copyFile(
     new URL("./fixtures/http/server.mjs", import.meta.url),
@@ -175,7 +174,21 @@ test("restore → new private URLs, existing policy, invalidated sessions and wo
     "--disable-tool",
     "echo",
   );
+  async function checkPrivateDocs({ dashboardUrl }, headers) {
+    const page = await fetch(dashboardUrl + "/docs", { redirect: "error" });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /id="signin"/);
+    const api = dashboardUrl + "/api/docs";
+    assert.equal((await fetch(api, { redirect: "error" })).status, 401);
+    assert.equal(
+      (await fetch(api, { headers, redirect: "error" })).status,
+      200,
+    );
+  }
   const stale = await dashboardSession(first, cli);
+  const changed = await cli("config", name, "--feature", "publicDocs=off");
+  assert.equal(changed.features.publicDocs, false);
+  await checkPrivateDocs(first, stale);
   const next = await restore(...source);
   assert.equal(next.deploymentId, first.deploymentId);
   assert.equal(next.previousBoxId, first.id);
@@ -193,7 +206,10 @@ test("restore → new private URLs, existing policy, invalidated sessions and wo
     await fetch(url, { headers, redirect: "error" })
   ).json();
   assert.equal(overview.tools.find((t) => t.name === "echo").enabled, 0);
+  assert.equal(overview.features.publicDocs, false);
+  await checkPrivateDocs(next, headers);
   assert.equal((await cli("test", name, "--sleep")).tools, 0);
+  await checkPrivateDocs(next, headers);
 });
 
 test("public HTTP → private dashboard, optional controls disabled, docs populated", async (t) => {
@@ -220,13 +236,14 @@ test("public HTTP → private dashboard, optional controls disabled, docs popula
   assert.equal(result.auth, "public");
   assert.equal((await cli("tools", name))[0].name, "echo");
   const api = result.dashboardUrl + "/api/";
-  assert.equal((await fetch(api + "docs")).status, 401);
+  assert.equal((await fetch(api + "docs")).status, 200);
   const headers = await dashboardSession(result, cli);
   const overview = await (await fetch(api + "overview", { headers })).json();
   assert.deepEqual(overview.features, {
     rateLimits: false,
     activity: false,
     toolControls: false,
+    publicDocs: true,
   });
   assert.equal(
     (await (await fetch(api + "docs", { headers })).json()).tools[0].name,
@@ -485,8 +502,8 @@ test("dashboard → protected UI, per-tool policy, call blocking and durable his
   const { name, dir, cli, deploy } = await trial(t);
   const result = await deploy("--", "uvx", "mcp-server-time@2026.12.5");
   assert.equal(result.docsUrl, result.dashboardUrl + "/docs");
-  for (const url of [result.dashboardUrl, result.docsUrl])
-    assert.match(await (await fetch(url)).text(), /id="signin"/);
+  assert.match(await (await fetch(result.dashboardUrl)).text(), /id="signin"/);
+  assert.match(await (await fetch(result.docsUrl)).text(), /data-public-docs/);
   assert.equal(
     (await fetch(result.dashboardUrl + "/api/overview")).status,
     401,

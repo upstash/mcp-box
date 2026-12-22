@@ -7,12 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from aiohttp.test_utils import unused_port
 from fakeredis import FakeRedis
 
 from dashboard.dashboard_auth import COOKIE, digest
+from dashboard.runtime import Runtime
 
 
 class Supervisor(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +34,7 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
             "index.html",
             "dashboard.js",
             "dashboard.css",
+            "docs.html",
             "docs.js",
             "signin.js",
         ]:
@@ -46,9 +49,11 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
         for name in ["test", "fixture"]:
             self.db.hset("mcp-box:{" + name + "}:policy", "server", "[true,1]")
             prefix = "mcp-box:{" + name + "}:"
+            self.db.hset(prefix + "deployment", "session", "current")
             self.db.hset(prefix + "owner", "owner", "owner@example.com")
             self.db.set(
-                prefix + "session:" + digest("x" * 43), "owner@example.com|owner"
+                prefix + "auth:current:session:" + digest("x" * 43),
+                "owner@example.com|owner",
             )
         self.cookie = {"Cookie": COOKIE + "=" + "x" * 43}
         self.commands = []
@@ -81,10 +86,21 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
             "transport": "http",
             "port": port,
             "path": "/rpc",
-            "dashboard": {"rateLimit": 1, "gatewayPort": public, "adminPort": admin},
+            "dashboard": {
+                "rateLimit": 1,
+                "gatewayPort": public,
+                "adminPort": admin,
+                "features": {
+                    "rateLimits": True,
+                    "toolControls": True,
+                    "activity": True,
+                    "publicDocs": True,
+                },
+            },
         }
         config = {
-            "id": "test",
+            "deploymentId": "test",
+            "sessionId": "current",
             "admin": self.admin,
             "url": self.url,
             "redis": {"url": f"http://127.0.0.1:{port}/redis"},
@@ -201,6 +217,74 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
         ) as response:
             return response.status, await response.json()
 
+    async def test_crashed_server_restarts_and_recovers_requests(self):
+        fixture = Path(__file__).parent / "fixtures" / "http" / "server.mjs"
+        self.configure(auth="bearer", port=unused_port())
+        marker = self.root / "crash"
+        code = """
+const fs = require("node:fs");
+const marker = process.argv[1];
+process.env.TEST_MARKER="fixture-only";
+if (!fs.existsSync(marker))
+  setInterval(() => { if (fs.existsSync(marker)) process.exit(42); }, 40);
+import(process.argv[2]);
+"""
+        result = await self.start(
+            "node", "-e", code, str(marker), fixture.resolve().as_uri()
+        )
+        self.assertEqual(result["status"], "running")
+        self.assertEqual((await self.rpc("tools/list"))[0], 200)
+        marker.touch()
+        await self.wait_status("starting")
+        self.assertEqual((await self.client.get(self.url)).status, 503)
+        healthy = await self.wait_status("running")
+        self.assertTrue(
+            any("Restarting in" in event["message"] for event in healthy["events"])
+        )
+        self.assertEqual(
+            (await self.rpc("tools/list"))[1]["result"]["tools"][0]["name"], "echo"
+        )
+
+    async def test_docs_can_be_private_from_the_first_boot(self):
+        options = self.configure()["dashboard"]
+        options["features"]["publicDocs"] = False
+        self.configure(dashboard=options)
+        await self.start()
+        self.assertIn(
+            'id="signin"', await (await self.client.get(self.admin + "/docs")).text()
+        )
+        self.assertEqual((await self.client.get(self.admin + "/api/docs")).status, 401)
+        self.assertEqual(
+            (
+                await self.client.get(self.admin + "/api/docs", headers=self.cookie)
+            ).status,
+            200,
+        )
+
+    async def test_repeated_failures_exhaust_restart_budget(self):
+        supervisor = Runtime(
+            self.root,
+            [],
+            json.loads((self.root / "deployment.json").read_text()),
+            json.loads((self.root / "dashboard.json").read_text()),
+            None,
+            None,
+        )
+
+        async def fail(**kwargs):
+            supervisor.state = "failed"
+
+        with (
+            patch("dashboard.runtime.RESTART_DELAYS", (0, 0, 0)),
+            patch.object(
+                supervisor, "restart", new=AsyncMock(side_effect=fail)
+            ) as restart,
+        ):
+            await supervisor.recover()
+            self.assertEqual(restart.await_count, 3)
+            self.assertEqual(supervisor.state, "failed")
+            await supervisor.close()
+
     async def test_quiet_subscriptions_release_connections_and_leave_room_for_rpc(self):
         await self.start()
         for _ in range(2):
@@ -259,7 +343,8 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
                 {
                     "admin": self.admin,
                     "url": "https://mcp.example.invalid/rpc",
-                    "id": "fixture",
+                    "deploymentId": "fixture",
+                    "sessionId": "current",
                     "redis": json.loads(config.read_text())["redis"],
                 }
             )
@@ -291,10 +376,11 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
             ) as response:
                 doc = await response.json()
                 self.assertEqual(doc["auth"], "oauth")
-                self.assertEqual(doc["oauth"], oauth)
-            self.assertEqual(
-                (await self.client.get(self.admin + "/api/docs")).status, 401
-            )
+                self.assertEqual(doc["oauth"], {"provider": "clerk"})
+            public = await self.client.get(self.admin + "/api/docs")
+            self.assertEqual(public.status, 200)
+            self.assertEqual(await public.json(), doc)
+            self.assertNotIn(oauth["issuer"], str(doc))
             await self.stop(self.process)
 
     async def test_server_auth_refuses_to_expose_an_anonymous_server(self):
@@ -456,7 +542,12 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.get(
             self.admin + "/api/docs", headers={"Cookie": COOKIE + "=" + "y" * 43}
         )
-        self.assertEqual(resp.status, 401)
+        self.assertEqual(resp.status, 200)
+        self.assertNotIn("isOwner", await resp.json())
+        denied = await self.client.get(
+            self.admin + "/api/overview", headers={"Cookie": COOKIE + "=" + "y" * 43}
+        )
+        self.assertEqual(denied.status, 401)
         for invite in [True, False]:
             resp = await self.client.post(
                 self.admin + "/api/verify",
@@ -512,7 +603,9 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["missing"], ["UPSTASH_EMAIL", "UPSTASH_API_KEY"])
         prefix = "mcp-box:{test}:"
         self.db.hset(prefix + "members", "teammate", "grant")
-        self.db.set(prefix + "session:" + digest("y" * 43), "teammate|grant")
+        self.db.set(
+            prefix + "auth:current:session:" + digest("y" * 43), "teammate|grant"
+        )
         for route in ["/api/features", "/api/settings"]:
             self.assertEqual((await self.client.get(self.admin + route)).status, 401)
             member = {"Cookie": COOKIE + "=" + "y" * 43}
@@ -598,6 +691,7 @@ class Supervisor(unittest.IsolatedAsyncioTestCase):
             revision=bad["revision"],
             changes={
                 "TEST_MARKER": "fixture-only",
+                "RESEND_API_KEY": "dedicated-service-key",
                 "LABEL": "$(touch never-run)\n'quoted'",
             },
         )

@@ -1,8 +1,16 @@
+import { dashboardLogin } from "./fixtures/dashboard.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { mkdir, readFile, writeFile, stat, symlink } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  writeFile,
+  stat,
+  symlink,
+  readdir,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { plan, configEntry, quote, safeEnv } from "../dist/plan.js";
@@ -39,6 +47,31 @@ test("non-interactive usage and operational errors are machine-readable", () => 
   assert.match(JSON.parse(noKey.stderr).error, /UPSTASH_BOX_API_KEY/);
   assert.equal(run("--help").status, 0);
 });
+
+test("empty agent deployments return needs-source without signing in or generating a project", () =>
+  withTemp(async (cwd) => {
+    for (const args of [[], ["--dry-run"]]) {
+      const result = spawnSync(
+        process.execPath,
+        [cli, "deploy", "--json", ...args],
+        {
+          cwd,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, HOME: cwd },
+        },
+      );
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      const response = JSON.parse(result.stderr);
+      assert.equal(response.status, "needs-source");
+      assert.equal(
+        response.action,
+        "npx @upstash/mcp-box deploy <path> --json",
+      );
+      assert.match(response.error, /weather sample/);
+      assert.deepEqual(await readdir(cwd), []);
+    }
+  }));
 
 test("dashboard is built in and obsolete sign-in flags are rejected", () => {
   for (const args of [
@@ -116,11 +149,72 @@ test("deploy defaults to . only when no other input is selected", async () =>
     assert.equal(empty.status, 1);
     assert.match(JSON.parse(empty.stderr).error, /Missing executable/);
   }));
-test("human help and previews are structured without dumping flags, arguments or nested JSON", () => {
+test("main help shows only everyday commands and links to the complete list", () => {
   const help = run("--help").stdout;
-  assert.match(help, /Deployment\n +run .*[\s\S]*Account\n/);
-  assert.match(help, /Manage deployments/);
-  assert.match(run("run", "--help").stdout, /--no-open/);
+  const names = (text) =>
+    Array.from(text.matchAll(/^  ([a-z]+) /gm), (match) => match[1]);
+  const primary = [
+    "deploy",
+    "dashboard",
+    "docs",
+    "list",
+    "logs",
+    "remove",
+    "login",
+    "logout",
+    "whoami",
+    "tools",
+    "test",
+    "token",
+  ];
+  assert.deepEqual(names(help), primary);
+  assert.match(help, /remove <name> --yes/);
+  assert.match(help, /npx @upstash\/mcp-box --help-all/);
+  assert.equal(run().stdout, help);
+  const all = run("--help-all");
+  assert.equal(all.status, 0, all.stderr);
+  const advanced = [
+    "config",
+    "redeploy",
+    "restore",
+    "inspect",
+    "url",
+    "connect",
+    "pause",
+    "resume",
+    "register",
+    "workos",
+  ];
+  assert.deepEqual(
+    names(all.stdout).sort(),
+    [...primary, ...advanced, "help"].sort(),
+  );
+});
+test("config rejects ambiguous and unsafe edits before looking up a Box", () => {
+  for (const [pattern, ...args] of [
+    [/only once/, "--disable-tool", "one", "--disable-tool", "two"],
+    [/one config operation/, "--rate-limit", "1", "--team"],
+    [/one config operation/, "--restart", "--unset-env", "KEY"],
+    [/requires --rate-limit/, "--tool", "get_forecast"],
+    [/calls per minute/, "--rate-limit", "1000000"],
+    [/calls per minute/, "--rate-limit", "-1"],
+    [/cannot be empty/, "--tool", "", "--rate-limit", "20"],
+    [/--feature/, "--feature", "publicDocs=true"],
+    [/--issuer/, "--oauth", "off", "--issuer", "https://login.example.com"],
+    [/printable/, "--invite", "not|valid"],
+  ]) {
+    const result = run("config", ...args, "--json");
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(JSON.parse(result.stderr).error, pattern);
+  }
+});
+test("each command keeps its detailed help, including advanced and nested commands", () => {
+  assert.match(run("deploy", "--help").stdout, /--no-env[\s\S]*--no-open/);
+  assert.match(run("help", "restore").stdout, /--deployment-id/);
+  assert.match(run("workos", "--help").stdout, /list [\s\S]*claim /);
+});
+test("human previews are structured without dumping flags, arguments or nested JSON", () => {
   const r = run(
     "deploy",
     "--dry-run",
@@ -285,7 +379,10 @@ test("stdio configuration and env-file are selected explicitly and kept out of p
     );
   }));
 test("refuse remote config, reserved credentials and unsafe shell environment names", () => {
-  assert.throws(() => safeEnv({ MCP_BOX_PRIVATE: "value" }), /reserved/);
+  assert.throws(
+    () => safeEnv({ MCP_BOX_PRIVATE: "value" }),
+    /reserved.*MCP_BOX_PRIVATE/,
+  );
   assert.throws(
     () =>
       configEntry(
@@ -336,6 +433,14 @@ test("safe archive contains executable files and skips symlinks, credentials and
       vars: "TOKEN=secret",
       ".npmrc": "no",
       id_rsa: "no",
+      ".envrc": "no",
+      ".env-prod": "no",
+      ".git-credentials": "no",
+      id_ecdsa: "no",
+      "sub/credentials.json": "no",
+      "secrets.json": "no",
+      "sub/service-account.json": "no",
+      "sub/SECRETS.JSON": "no",
       "secret.txt": "no",
       ignored: "no",
       "sub/key.pem": "no",
@@ -435,6 +540,7 @@ test("credential ownership and replacement checks", async () =>
         origin: url,
         path: "/rpc",
         token: "test-secret",
+        dashboard: dashboardLogin,
         createdAt: 123,
       });
       assert.equal((await stat(join(dir, id + ".json"))).mode & 0o777, 0o600);
@@ -599,7 +705,7 @@ test("a failed build rolls back only the Box allocated by the current deployment
   });
 });
 
-test("remote sources and non-terminal wizard calls fail without prompting", () => {
+test("remote sources and the removed run command fail without prompting", () => {
   for (const source of [
     "https://github.com/example/project",
     "git@github.com:example/project.git",
@@ -609,5 +715,168 @@ test("remote sources and non-terminal wizard calls fail without prompting", () =
   }
   assert.equal(run("deploy", "--ref", "main", "--dry-run").status, 2);
   const result = run("run", "--json");
-  assert.match(JSON.parse(result.stderr).error, /terminal/);
+  assert.equal(result.status, 2);
+  assert.match(JSON.parse(result.stderr).error, /unknown command.*run/i);
 });
+
+function terminalCLI(cwd, ...args) {
+  return spawnSync(
+    process.execPath,
+    [
+      "--import",
+      new URL("./fixtures/terminal.mjs", import.meta.url).href,
+      cli,
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: "utf8",
+      timeout: 8000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: cwd,
+        NO_COLOR: "1",
+        MCP_BOX_HOME: join(cwd, ".mcp-box"),
+      },
+    },
+  );
+}
+
+test("bare invocation, deploy and deploy . use the same empty-folder wizard in a terminal", () =>
+  withTemp(async (cwd) => {
+    for (const args of [[], ["deploy"], ["deploy", "."]]) {
+      const r = terminalCLI(cwd, ...args);
+      assert.ifError(r.error);
+      assert.equal(r.status, 130, r.stdout + r.stderr);
+      assert.match(r.stdout, /Wizard choice .*Try a sample weather server/);
+    }
+    assert.deepEqual(await readdir(cwd), []);
+  }));
+
+test("terminal deploy <path> previews the wizard with settings and flags, while --json always stays scripted", () =>
+  withTemp(async (cwd) => {
+    const project = join(cwd, "weather");
+    await mkdir(project);
+    await writeFile(
+      join(project, "package.json"),
+      JSON.stringify({ name: "weather-mcp", bin: "index.js" }),
+    );
+    await writeFile(join(project, "index.js"), "");
+    await writeFile(join(project, ".env"), "SERVICE_KEY=local-fixture-value");
+    const args = [
+      "deploy",
+      "./weather",
+      "--transport",
+      "stdio",
+      "--dry-run",
+      "--rate-limit",
+      "12",
+      "--no-open",
+    ];
+    const preview = terminalCLI(cwd, ...args);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.match(preview.stdout, /MCP Box.*Preview/);
+    assert.match(preview.stdout, /SERVICE_KEY/);
+    assert.match(preview.stdout, /12 calls\/min/);
+    assert.doesNotMatch(preview.stdout + preview.stderr, /local-fixture-value/);
+    const skipped = terminalCLI(cwd, ...args, "--no-env");
+    assert.equal(skipped.status, 0, skipped.stderr);
+    assert.doesNotMatch(skipped.stdout, /SERVICE_KEY/);
+    for (const script of [
+      ["--json", ...args],
+      [...args, "--json"],
+    ]) {
+      const result = terminalCLI(cwd, ...script);
+      assert.equal(result.status, 0, result.stderr);
+      const data = JSON.parse(result.stdout);
+      assert.equal(data.operation, "deploy");
+      assert.deepEqual(data.envKeys, []);
+      assert.equal(data.dashboard.rateLimit, 12);
+    }
+  }));
+
+test("dashboard starts OAuth for missing and revoked CLI sessions only when opening interactively", () =>
+  withTemp(async (cwd) => {
+    const home = join(cwd, ".mcp-box");
+    await mkdir(home);
+    await writeFile(
+      join(home, "box_123.json"),
+      JSON.stringify({
+        origin: "https://mcp.example.invalid",
+        path: "/mcp",
+        createdAt: 1,
+        dashboard: {
+          ...dashboardLogin,
+          upstashAuth: "oauth",
+          createdAt: 1,
+          redisUrl: "https://example.upstash.io",
+        },
+      }),
+    );
+    for (const state of ["missing", "revoked"]) {
+      if (state === "revoked")
+        await writeFile(
+          join(home, ".upstash-login.json"),
+          JSON.stringify({
+            access: "cached",
+            refresh: "revoked",
+            expires: Date.now() + 3600000,
+            client: "client",
+          }),
+        );
+      const result = terminalCLI(cwd, "dashboard");
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Fixture reached Upstash OAuth registration/);
+    }
+    const script = terminalCLI(cwd, "dashboard", "--json");
+    assert.equal(JSON.parse(script.stderr).status, "needs-login");
+    assert.doesNotMatch(
+      terminalCLI(cwd, "dashboard", "--no-open").stderr,
+      /Fixture reached/,
+    );
+    assert.equal(
+      JSON.parse(terminalCLI(cwd, "docs", "--json").stdout).url,
+      "https://admin.example.invalid/docs",
+    );
+  }));
+
+test("terminal previews preserve explicit config, command, workspace and provider options", () =>
+  withTemp(async (cwd) => {
+    const dir = join(cwd, "server");
+    await mkdir(dir);
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({ name: "local-mcp", bin: "server.js" }),
+    );
+    await writeFile(join(dir, "server.js"), "");
+    await writeFile(
+      join(cwd, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { demo: { command: "uvx", args: ["demo"] } },
+      }),
+    );
+    function preview(...args) {
+      const result = terminalCLI(cwd, "deploy", "--dry-run", ...args);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, /Preview only/);
+      return result.stdout;
+    }
+    assert.match(preview("--config", "mcp.json", "--server", "demo"), /demo/);
+    assert.match(preview("--", "uvx", "mcp-server-time"), /mcp-server-time/);
+    assert.match(
+      preview("--subdir", "server", "--transport", "stdio", "--size", "medium"),
+      /medium/,
+    );
+    assert.match(
+      preview(
+        "server",
+        "--transport",
+        "stdio",
+        "--oauth",
+        "clerk",
+        "--issuer",
+        "https:\/\/login.example.invalid",
+      ),
+      /login.example.invalid/,
+    );
+  }));

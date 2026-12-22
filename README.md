@@ -1,80 +1,49 @@
 # MCP Box
 
-Deploy a local MCP server to [Upstash Box](https://upstash.com/docs/box/overall/quickstart) and connect to it from Claude Code, Codex or another MCP client. MCP Box turns a stdio command or a Streamable HTTP server into a remote HTTPS endpoint with a dashboard and searchable tool docs.
+Deploy a local MCP server to an HTTPS endpoint with a private dashboard and searchable tool docs. MCP Box supports stdio and Streamable HTTP. The server runs in your Upstash account and wakes on request.
 
-Your server runs in your Upstash account. When the Box sleeps, a request to the MCP endpoint, dashboard or docs wakes it.
+[Deployment guide](docs/deployment.md) · [Dashboard](docs/dashboard.md) · [Operations](docs/operations.md) · [Troubleshooting](docs/troubleshooting.md)
 
-[Quickstart](#quickstart) · [Deployment guide](docs/deployment.md) · [Dashboard](docs/dashboard.md) · [Operations](docs/operations.md) · [Troubleshooting](docs/troubleshooting.md)
+## Deploy
 
-## Quickstart
-
-The CLI requires Node.js 22.13 or later and npm, even for Python servers. Open a terminal in your MCP project and start the wizard.
+Open a terminal in your MCP project. You'll need Node.js 22.13 or later and npm, even for [Python servers](docs/deployment.md#python-projects).
 
 ```sh
-npx @upstash/mcp-box@latest
+npx @upstash/mcp-box deploy
 ```
 
-The same command works for Node.js and [Python projects](docs/deployment.md#python-projects). For Python, keep `requirements.txt` or `pyproject.toml` next to your runnable `server.py` or `main.py`. MCP Box installs the dependencies inside the Box.
+`npx @upstash/mcp-box` opens the same wizard. Use `npx @upstash/mcp-box deploy ./server` to choose another folder or `npx @upstash/mcp-box deploy --json` for scripts.
 
-1. **Sign in to Upstash.** Choose a personal account or team with write access to Box and Redis. The CLI saves the login locally.
-2. **Review the server.** The wizard detects a local project or stdio config entry. It asks you to choose if it finds several. Review the variable names it will send from your project’s `.env`. The wizard reads this file even if Git ignores it. Use `run --no-env` to skip the file.
-3. **Confirm the deployment.** Accept the suggested name or enter your own. The CLI creates a Box and a dedicated Redis database, prints the **MCP server**, **Dashboard** and **Docs** URLs, and opens the dashboard.
-4. **Connect a client.** Choose **Copy agent prompt** and paste it into your coding agent on the deployment machine. The prompt explains how to connect and list tools. Keep credentials out of chat.
+**No server yet?** Run the command in an empty folder and choose **Try a sample weather server**. The editable [weather MCP](examples/weather/README.md) uses Open-Meteo’s free non-commercial API without a weather key.
 
-**Missing a server key?** If a private server declares required settings in `server.json` and some are missing, the wizard can open **Settings → Environment** while the endpoint stays offline. Enter your server’s credentials and choose **Save & restart**. Your Upstash login provisions the infrastructure. The server still needs its own credentials for services it calls.
+Sign in to Upstash, review the project and the variable names loaded from `.env`, then confirm the deployment. The CLI creates a Box and a dedicated Redis database, prints three URLs and opens your dashboard. If the server needs credentials, add them under **Settings → Environment**.
 
-To preview the deployment without signing in or creating resources, run `npx @upstash/mcp-box@latest run --dry-run`. Live deployments can incur [Box](https://upstash.com/pricing/box) and [Redis](https://upstash.com/pricing/redis) charges. Only deploy code you trust. It can access runtime secrets and the entire dedicated database.
+Only deploy code you trust. It can access the runtime secrets and database. [Box](https://upstash.com/pricing/box) and [Redis](https://upstash.com/pricing/redis) usage can incur charges. Preview locally with `npx @upstash/mcp-box deploy --dry-run`.
 
-![MCP Box dashboard with tool traffic, latency, rate limits and enabled tools](./docs/assets/dashboard.png)
+![MCP Box dashboard showing tool traffic, latency, rate limits and enabled tools](./docs/assets/dashboard.png)
 
-## Manage access and tools
+## Connect
 
-- **Tools and Activity** let you disable individual tools, set per-minute limits and inspect recent calls. By default all tools are enabled, activity tracking is on and calls are unlimited.
-- **Docs** lists enabled tools, inputs and limits. Copy the catalog as Markdown or JSON. Most servers populate it during deployment, before you connect a client.
-- **Team** lets the owner invite teammates with single-use links. Members can manage tool controls and limits. Invitations grant dashboard access only.
-- **MCP access** uses a private bearer token by default. Keep a server’s [built-in OAuth](docs/deployment.md#server-managed-oauth) or add [Clerk or WorkOS](docs/deployment.md#gateway-oauth) to a server without sign-in. If the server requires OAuth, sign in when prompted or run `mcp-box tools <name> --login` to load its catalog.
+Choose **Copy agent prompt** in the dashboard and paste it into Claude Code, Codex or another coding agent on the deployment machine. Ask it to list the tools. With the weather sample, try “Will I need an umbrella in Istanbul tomorrow?”
 
-## CLI reference
+- **MCP server** is the URL for clients. It requires a bearer token by default. To share access securely, [retrieve the token locally](docs/deployment.md#access-and-secrets) or [configure OAuth](docs/deployment.md#gateway-oauth). Keep secrets out of chat.
+- **Dashboard** is private. Reopen it with `npx @upstash/mcp-box dashboard` to manage tools, limits and team access. If you signed out of the CLI, the browser prompts you to sign in to Upstash again.
+- **Docs** shows enabled tools and their inputs. It's public by default. For sensitive tool metadata, deploy with `npx @upstash/mcp-box deploy --no-public-docs` or turn off **Public docs** in Settings.
 
-Install the executable with `npm install -g @upstash/mcp-box` or replace `mcp-box` below with `npx @upstash/mcp-box@latest`. Replace `memory` with your deployment name.
+## Update
 
-| Task                                                   | Command                                             |
-| ------------------------------------------------------ | --------------------------------------------------- |
-| Deploy a local project                                 | `mcp-box run ./my-server`                           |
-| Use an existing empty Redis database with eviction off | `mcp-box run --redis-db <id>`                       |
-| Reopen the dashboard or docs                           | `mcp-box dashboard memory` or `mcp-box docs memory` |
-| Check connectivity and tool discovery                  | `mcp-box test memory`                               |
-| Read recent server output                              | `mcp-box logs memory --lines 50`                    |
-| Update code and keep the same URLs                     | `mcp-box redeploy memory`                           |
-| Rebuild a deleted Box with new URLs                    | `mcp-box restore memory`                            |
+Edit your code and run `npx @upstash/mcp-box deploy` again in the same folder. With one linked server, the [update](docs/operations.md#update-server-code) starts immediately and briefly restarts it. Your URLs, dashboard, Redis database and remote settings stay the same. Updates skip the local `.env`.
 
-[In-place updates](docs/operations.md#update-server-code) keep the existing gateway, Redis database and environment. Use **Settings** to change runtime variables. [Restore](docs/operations.md#restore-a-deleted-box) requires the original local recovery record, Redis database and server source. Back up application data and server credentials separately.
+To change settings without deploying code, use the dashboard or the [management CLI](docs/operations.md#manage-an-existing-server). For example, `npx @upstash/mcp-box config --rate-limit 60` limits the server to 60 tool calls per minute. Agents can inspect the result with `npx @upstash/mcp-box config --json`.
 
-## Scripts and agents
+**Updates replace the application folder.** Keep persistent files elsewhere, for example in `/workspace/home/data`. Back them up before removing the Box.
 
-`mcp-box deploy` is noninteractive and defaults to the current directory. Clone Git repositories locally first. Pass runtime settings explicitly with `--env-file`. Preview a local server or a standalone stdio command without credentials.
+## Remove
 
 ```sh
-mcp-box deploy --dry-run --json
-mcp-box deploy --dry-run --json --name memory -- npx -y @modelcontextprotocol/server-memory@2.2.3
+npx @upstash/mcp-box remove <name> --yes
 ```
 
-To deploy the memory example, sign in once and request a new database. If you have `UPSTASH_BOX_API_KEY` set, unset it first so the CLI can use your browser login for both services. For unattended deployments, see [CI credentials and Redis options](docs/deployment.md#upstash-login-and-redis).
+This permanently deletes the Box, its files and URLs. Redis and the local [recovery record](docs/operations.md#restore-a-deleted-box) remain. Delete the database separately in the Upstash Console when you no longer need it.
 
-```sh
-mcp-box login
-mcp-box deploy --name memory --create-redis -- npx -y @modelcontextprotocol/server-memory@2.2.3
-mcp-box tools memory
-```
-
-With the CLI installed, add the [agent skill](skills/mcp-box/SKILL.md) with `npx skills add upstash/mcp-box --skill mcp-box --agent claude-code`. For Codex use `--agent codex`. Try asking “Preview this MCP deployment and tell me which settings are missing. Stop before creating resources.”
-
-## Clean up
-
-Remove the endpoint from your MCP client, then run `mcp-box remove memory --yes` to permanently delete the Box, its files and its URLs. The dedicated Redis database remains for recovery. Delete it separately in the Upstash Console when you no longer need it.
-
-## Run from source
-
-In this checkout, run `npm ci` and `npm run build`. From your MCP project, use `node /path/to/mcp-box/dist/cli.js` to test the local build. To explore the dashboard with sample data, run `npm run preview:dashboard` in this checkout and open the printed URL.
-
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+[Noninteractive CLI](docs/deployment.md#noninteractive-deployment) · [Agent skill](skills/mcp-box/SKILL.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

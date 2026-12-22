@@ -11,28 +11,35 @@ import {
 import { providerSetup, provisionProvider } from "./provider-wizard.js";
 import { accent, review } from "./presentation.js";
 import { availableName, checkDeploymentName, list, nameOf } from "./boxes.js";
-import { homedir } from "node:os";
+import { oauthOwner } from "./dashboard-login.js";
+import { projectChoice } from "./project-choice.js";
+import { linkedProjects, projectReceipts } from "./recovery.js";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, basename } from "node:path";
-import { lstat } from "node:fs/promises";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
-import { login, LoginRequired, oauthAccount } from "./login.js";
-import { optionalFile } from "./source.js";
-import { looksLikePythonMcp, pythonRecipe } from "./python.js";
+import { login, LoginRequired, oauthAccount, upstashAuth } from "./login.js";
+import { hasSetupOptions } from "./scripted.js";
+import { localSource, optionalFile } from "./source.js";
+import { looksLikePythonMcp } from "./python.js";
 import {
   configEntry,
-  reservedKeys,
-  requiresEnvFile,
+  inferName,
+  projectSettings,
   plan,
   slug,
   validName,
   type Options,
   type Plan,
 } from "./plan.js";
-import { z } from "zod";
+import { serverHints } from "./server-hints.js";
+import { createWeather, emptyFolder } from "./weather.js";
+export { serverHints };
 
 type Input = {
   dir?: string;
+  weather?: boolean;
   config?: string;
   server?: string;
   label: string;
@@ -94,7 +101,11 @@ export async function detect(path: string): Promise<Input[]> {
   }
   return choices;
 }
-async function source(initial?: string, start?: string): Promise<Input> {
+async function source(
+  initial: string | undefined,
+  start: string | undefined,
+  options: { checkLinks: boolean; weather: boolean; dryRun: boolean },
+): Promise<Input> {
   let target = initial ?? process.cwd();
   for (;;) {
     try {
@@ -104,9 +115,36 @@ async function source(initial?: string, start?: string): Promise<Input> {
       const isDirectory = (await lstat(path)).isDirectory();
       if (start && isDirectory)
         return { dir: path, start, label: printable(basename(path)) };
+      const empty = isDirectory && (await emptyFolder(path));
+      // Local links take precedence over adjacent client configs. Verify the
+      // signed-in owner before selecting an actual deployment.
+      const links =
+        isDirectory && (options.checkLinks || empty)
+          ? await linkedProjects(path)
+          : [];
+      if (
+        !empty &&
+        options.checkLinks &&
+        links.some((l) => l.upstashAuth === "oauth")
+      )
+        return { dir: path, label: printable(basename(path)) };
       const found = await detect(path);
       if (found.length === 1) return found[0];
-      if (found.length || (initial && isDirectory)) {
+      if (empty && options.weather && !links.length) {
+        ui.log.info("No MCP server found in " + printable(path) + ".");
+        const choice = await choose("How would you like to get started?", [
+          {
+            value: "weather",
+            label: "Try a sample weather server",
+            hint: options.dryRun
+              ? "Preview only"
+              : "Creates files here · no weather API key",
+          },
+          { value: "other", label: "Choose an existing MCP project" },
+        ]);
+        if (choice === "weather")
+          return { dir: path, label: "Weather", weather: true };
+      } else if (found.length || (initial && isDirectory && !empty)) {
         const options: Choice[] = found.map((c, i) => ({
           label: c.label,
           value: String(i),
@@ -172,31 +210,17 @@ async function signInForDeployment() {
   }
   if (identity.readOnly)
     throw Error(
-      "Deployment requires write access. Run mcp-box login and turn off read-only access.",
+      "Deployment requires write access. Run npx @upstash/mcp-box login and turn off read-only access.",
     );
   ui.log.success(
     `Upstash  ${printable(String(identity.email))} · ${printable(String(identity.team))}`,
   );
+  return oauthOwner(identity);
 }
 
-async function deploymentName(
-  input: Input,
-  dryRun: boolean,
-  requested?: string,
-) {
-  const base =
-    requested ??
-    (slug((input.server ?? basename(input.dir!)).replace(/-mcp$/, "")) ||
-      "server");
-  // Always check the wizard's signed-in account, even with a CI key in the shell.
-  // The deploy-time check still protects against names claimed during setup.
-  const names = new Set(dryRun ? [] : (await list("oauth")).map(nameOf));
+function deploymentName(base: string, names: Set<string>, requested?: string) {
   const suggested = availableName(base, names);
   const provided = requested && suggested === base;
-  if (suggested !== base && input.dir)
-    ui.log.info(
-      `To update ${base} and keep its URLs and Redis, cancel and run mcp-box redeploy ${base} in the project directory.`,
-    );
   return {
     suggested,
     provided,
@@ -213,121 +237,17 @@ async function deploymentName(
   };
 }
 
-const packageHints = z.object({
-  transport: z.object({ type: z.string() }).optional(),
-  environmentVariables: z
-    .array(
-      z.object({
-        name: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/),
-        isRequired: z.boolean().optional(),
-      }),
-    )
-    .optional(),
-});
-async function declaredPackage(dir?: string) {
-  if (!dir) return;
-  const manifest = await optionalFile(join(dir, "server.json"));
-  if (!manifest) return;
-  let packages;
-  try {
-    packages = JSON.parse(manifest)?.packages;
-  } catch {
-    return;
-  }
-  if (!Array.isArray(packages) || packages.length !== 1) return;
-  return packageHints.safeParse(packages[0]).data;
-}
-
-// A hint for the interactive review only. Never import or run the project.
-// The gateway must still verify the challenge and discovery metadata at boot.
-async function entryHints(dir: string) {
-  if (!(await lstat(join(dir, "package.json")).catch(() => undefined))) {
-    const py = await pythonRecipe(dir);
-    if (py) return { serverAuth: false, transport: py.listener?.transport };
-  }
-  let stdio = false;
-  let http = false;
-  for (const root of [dir, join(dir, "src")]) {
-    if (!(await lstat(root).catch(() => undefined))?.isDirectory()) continue;
-    for (const name of ["index", "server", "app"]) {
-      for (const ext of ["ts", "js", "mjs"]) {
-        const path = join(root, name + "." + ext);
-        const info = await lstat(path).catch(() => undefined);
-        if (!info?.isFile() || info.size > 256 * 1024) continue;
-        const source = await optionalFile(path).catch(() => undefined);
-        if (!source) continue;
-        const code = source.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
-        stdio ||= /\b(?:new\s+StdioServerTransport|serveStdio)\s*\(/.test(code);
-        http ||=
-          /\b(?:new\s+(?:WebStandard)?StreamableHTTPServerTransport|createMcpHandler)\s*\(/.test(
-            code,
-          );
-        if (
-          (/\bwithMcpAuth\s*\([^)]{0,500}\{[^}]{0,1000}\brequired\s*:\s*true\b/.test(
-            code,
-          ) &&
-            /["'\x60]\/\.well-known\/oauth-protected-resource(?:\/|["'\x60])/.test(
-              code,
-            )) ||
-          (/\brequireBearerAuth\s*\(/.test(code) &&
-            /\bmcpAuth(?:Metadata)?Router\s*\(/.test(code))
-        )
-          return { serverAuth: true, transport: "http" };
-      }
-    }
-  }
-  // Servers that support both still need the developer to select a launch mode.
-  return {
-    serverAuth: false,
-    transport: stdio === http ? undefined : stdio ? "stdio" : "http",
-  };
-}
-export async function serverHints(dir?: string) {
-  const pkg = await declaredPackage(dir);
-  const type = pkg?.transport?.type;
-  const transport =
-    type === "stdio"
-      ? "stdio"
-      : type === "streamable-http"
-        ? "http"
-        : undefined;
-  const required = (pkg?.environmentVariables ?? [])
-    .filter((item) => item.isRequired)
-    .map((item) => item.name);
-  const entry = dir && type !== "stdio" ? await entryHints(dir) : undefined;
-  const serverAuth = entry?.serverAuth ?? false;
-  return {
-    transport: serverAuth
-      ? "http"
-      : (transport ?? (type ? undefined : entry?.transport)),
-    required,
-    serverAuth,
-  };
-}
-
 export async function wizard(
   path?: string,
   dryRun = false,
-  options: Pick<
-    Options,
-    | "name"
-    | "envFile"
-    | "start"
-    | "serverAuth"
-    | "public"
-    | "port"
-    | "path"
-    | "redisDb"
-    | "oauth"
-  > & {
-    env?: boolean;
-    transport?: "stdio" | "http";
-  } = {},
+  { env, ...options }: Options & { env?: boolean } = {},
+  command: string[] = [],
 ) {
   ui.intro(accent("MCP Box", 32) + (dryRun ? "  /  Preview" : "  /  Deploy"));
+  let previewDir: string | undefined;
   try {
     if (options.name !== undefined) validName(options.name);
-    if (options.env === false && options.envFile !== undefined)
+    if (env === false && options.envFile !== undefined)
       throw Error("Choose either --no-env or --env-file.");
     if (options.oauth && (options.public || options.serverAuth))
       throw Error("--oauth cannot be combined with --public or --server-auth.");
@@ -339,8 +259,46 @@ export async function wizard(
       options.port !== undefined || options.path !== undefined;
     if (httpOverride && options.transport === "stdio")
       throw Error("--port and --path require an HTTP server in the wizard.");
-    if (!dryRun) await signInForDeployment();
-    const input = await source(path, options.start);
+    // Explicit setup options are for a fresh deployment. Never silently drop
+    // build, runtime or authentication changes on an in-place update.
+    if (options.transport === "auto") delete options.transport;
+    const setup =
+      env === false || hasSetupOptions(options) || command.length > 0;
+    if (!!options.config !== !!options.server)
+      throw Error("Use --config and --server together");
+    if ([!!path, !!options.config, !!command.length].filter(Boolean).length > 1)
+      throw Error(
+        "Provide one local directory, --config, or -- <command> [args...]",
+      );
+    if ((options.config || command.length) && (options.start || options.subdir))
+      throw Error("--subdir and --start require a local directory");
+    const workspace = options.subdir
+      ? await localSource(path ?? ".", options.subdir)
+      : undefined;
+    let input: Input;
+    if (options.config && options.server)
+      input = {
+        config: options.config,
+        server: options.server,
+        label: printable(options.server),
+      };
+    else if (command.length) input = { label: inferName(command) };
+    else if (workspace)
+      input = {
+        dir: workspace.root,
+        start: options.start,
+        label: printable(workspace.name),
+      };
+    else
+      input = await source(path, options.start, {
+        checkLinks: !setup,
+        weather:
+          !options.envFile &&
+          !options.serverAuth &&
+          !httpOverride &&
+          options.transport !== "http",
+        dryRun,
+      });
     if (
       input.config &&
       (options.start ||
@@ -351,8 +309,63 @@ export async function wizard(
       throw Error(
         "Use a local project directory for a custom command or HTTP server. Config entries run over stdio.",
       );
-    const hints = await serverHints(input.start ? undefined : input.dir);
-    const launchMode = input.start?.match(
+    if (input.weather) {
+      if (dryRun) {
+        previewDir = await mkdtemp(join(tmpdir(), "mcp-box-weather-"));
+        input.dir = previewDir;
+      }
+      await createWeather(input.dir!);
+      if (!dryRun)
+        ui.log.success(
+          "Created the weather sample. Edit server.js to customize it.",
+        );
+    }
+    if (dryRun && input.dir && !setup && !input.weather) {
+      const links = (await linkedProjects(input.dir)).filter(
+        (l) => l.upstashAuth === "oauth",
+      );
+      if (links.length) {
+        const id =
+          links.length === 1
+            ? links[0].id
+            : await choose(
+                "Preview which deployment?",
+                links.map((l) => ({ label: l.name, value: l.id })),
+              );
+        const link = links.find((l) => l.id === id);
+        if (!link || link.removed)
+          throw Error(
+            "Deployment removed. Run the wizard without --dry-run to restore or start fresh.",
+          );
+        ui.outro("Previewing update to " + link.name);
+        return {
+          target: { ...link, action: "redeploy" as const },
+          root: input.dir,
+        };
+      }
+    }
+    const auth = upstashAuth(!options.dashboardRedis);
+    const principal =
+      dryRun || auth !== "oauth" ? undefined : await signInForDeployment();
+    const projectName =
+      input.server ??
+      workspace?.name ??
+      (input.dir ? basename(input.dir) : inferName(command));
+    const base =
+      options.name ??
+      (input.weather
+        ? "weather"
+        : slug(projectName.replace(/-mcp$/, "")) || "server");
+    const rows = dryRun ? [] : await list(auth);
+    if (input.dir && principal && !setup && !input.weather) {
+      const projects = await projectReceipts(input.dir, principal);
+      const choice = await projectChoice(input.dir, projects, rows);
+      if (choice) return choice;
+    }
+    const hints = await serverHints(
+      input.start ? undefined : (workspace?.dir ?? input.dir),
+    );
+    const launchMode = (input.start ?? command.join(" ")).match(
       /(?:^|\s)--transport(?:\s+|=)(stdio|http|streamable-http)(?:\s|$)/,
     )?.[1];
     const declared =
@@ -360,7 +373,7 @@ export async function wizard(
         ? "stdio"
         : launchMode
           ? "http"
-          : hints.transport;
+          : (hints.transport ?? (command.length ? "stdio" : undefined));
     const inferredAuth =
       hints.serverAuth &&
       !options.public &&
@@ -371,7 +384,11 @@ export async function wizard(
       serverAuth || httpOverride ? "http" : (options.transport ?? declared);
     ui.log.info(
       [
-        input.dir ? printable(basename(input.dir)) : input.label,
+        input.weather
+          ? "Weather · Open-Meteo · non-commercial demo"
+          : input.dir
+            ? printable(basename(input.dir))
+            : input.label,
         detected === "http" ? "HTTP" : detected,
         inferredAuth
           ? "Detected built-in MCP OAuth"
@@ -382,21 +399,30 @@ export async function wizard(
         .filter(Boolean)
         .join(" · "),
     );
+    const guidedProvider =
+      options.oauth && options.issuer === undefined ? options.oauth : undefined;
     const opts: Options = {
+      ...options,
+      oauth: guidedProvider ? undefined : options.oauth,
       config: input.config,
       server: input.server,
       start: input.start,
-      envFile: options.envFile,
       autoEnv:
-        !!input.dir && options.env !== false && options.envFile === undefined,
-      port: options.port,
-      path: options.path,
-      redisDb: options.redisDb,
-      createRedis: options.redisDb === undefined,
+        !!input.dir &&
+        !input.weather &&
+        env !== false &&
+        options.envFile === undefined,
+      createRedis:
+        options.createRedis ||
+        (!options.dashboardRedis && options.redisDb === undefined),
       dryRun,
       interactive: true,
     };
-    const naming = await deploymentName(input, dryRun, options.name);
+    const naming = deploymentName(
+      base,
+      new Set(rows.map(nameOf)),
+      options.name,
+    );
     opts.name = naming.suggested;
     if (options.oauth && serverAuth)
       throw Error(
@@ -404,7 +430,7 @@ export async function wizard(
       );
     // Provider provisioning needs a final name before setup. For ordinary runs,
     // entering the name after the review also authorizes resource creation.
-    if (options.oauth && !naming.provided)
+    if (!dryRun && options.oauth && !naming.provided)
       opts.name = await naming.askName("Deployment name");
     const transport =
       detected ??
@@ -425,7 +451,7 @@ export async function wizard(
     opts.serverAuth = serverAuth;
     let preview: Plan;
     try {
-      preview = await plan(input.dir, [], opts);
+      preview = await plan(input.dir, command, opts);
     } catch (error) {
       if (
         !input.dir ||
@@ -440,44 +466,22 @@ export async function wizard(
         undefined,
         (v) => (v ? undefined : "Enter a start command"),
       );
-      preview = await plan(input.dir, [], opts);
+      preview = await plan(input.dir, command, opts);
     }
     if (opts.public)
       ui.log.warn("Anyone with the URL can call this MCP server.");
-    const pending = options.oauth
-      ? await providerSetup(opts, options.oauth)
+    const pending = guidedProvider
+      ? await providerSetup(opts, guidedProvider)
       : undefined;
-    let p = options.oauth ? await plan(input.dir, [], opts) : preview;
+    let p = guidedProvider ? await plan(input.dir, command, opts) : preview;
     const summary = p.summary;
-    const required = [...new Set(hints.required)].filter(
-      (name) =>
-        ![
-          "MCP_BOX_ORIGIN",
-          "PATH",
-          ...(opts.transport === "http" ? ["HOST", "PORT"] : []),
-        ].includes(name),
+    const { required, missing, deferred } = projectSettings(
+      hints.required,
+      summary.transport,
+      p.env,
+      !options.oauth && !opts.public,
     );
-    const missing = required.filter(
-      (name) => !Object.hasOwn(p.env, name) || !p.env[name].trim(),
-    );
-    // Never defer a provider registration or an anonymous deployment.
-    const deferred = !options.oauth && !opts.public;
-    if (deferred) {
-      // Avoid allocating a Box when setup cannot be finished in the dashboard.
-      const reserved = missing.find(
-        (key) => reservedKeys.has(key) || key.startsWith("MCP_BOX_"),
-      );
-      if (reserved)
-        throw Error(
-          `${reserved} is reserved for deployment. Configure the server to use a separate credential name.`,
-        );
-      const explicit = missing.filter(requiresEnvFile);
-      if (explicit.length)
-        throw Error(
-          `Use a dedicated --env-file for ${explicit.join(", ")}. These settings cannot be entered in the dashboard.`,
-        );
-      p.required = required;
-    }
+    p.required = required;
     const fromProject = opts.autoEnv && summary.envKeys.length > 0;
     ui.note(
       review(p, fromProject, pending),
@@ -539,7 +543,7 @@ export async function wizard(
     if (pending) {
       checkDeploymentName(summary.name, await list(p.upstashAuth));
       claimId = await provisionProvider(pending, opts);
-      const updated = await plan(input.dir, [], opts);
+      const updated = await plan(input.dir, command, opts);
       if (!isDeepStrictEqual(p.env, updated.env))
         throw Error(
           "Server settings changed after review. Run the wizard again.",
@@ -547,11 +551,13 @@ export async function wizard(
       p = updated;
     }
     ui.outro("Deploying " + summary.name);
-    return { p, opts, claimId };
+    return { p, opts, claimId, weather: input.weather };
   } catch (error) {
     if (error === interrupted) process.exitCode = 130;
     else if (error !== abort) throw error;
     ui.cancel("Canceled. No deployment created.");
     return;
+  } finally {
+    if (previewDir) await rm(previewDir, { recursive: true, force: true });
   }
 }

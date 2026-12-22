@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   readFileSync,
   writeFileSync,
@@ -47,7 +48,7 @@ const trial = (run) =>
       assert.ifError(r.error);
       assert.doesNotMatch(
         r.stdout + r.stderr,
-        /fixture-redis-secret|preview-secret-|fixture-box-secret|env-secret-value/,
+        /fixture-redis-secret|preview-secret-|fixture-box-secret|env-secret-value|unrelated-local-secret/,
       );
       assert.equal(r.status, ok ? 0 : 1, r.stdout + r.stderr);
       return JSON.parse(ok ? r.stdout : r.stderr);
@@ -57,8 +58,249 @@ const trial = (run) =>
     const deploy = (...args) =>
       call("deploy", "--dashboard-redis", "--name", "demo", ...args);
     const remove = () => call("remove", "demo", "--yes");
-    await run({ dir, read, save, env, call, fail, deploy, remove });
+    await run({
+      dir,
+      cwd,
+      read,
+      save,
+      env,
+      call,
+      fail,
+      deploy,
+      remove,
+      error: (...args) => invoke(false, ...args),
+    });
   });
+
+test("private docs are configured before startup and retained on restore", () =>
+  trial(({ deploy, read, remove, call }) => {
+    deploy("--no-public-docs");
+    assert.equal(read().plan.dashboard.features.publicDocs, false);
+    remove();
+    call("restore", "demo");
+    assert.equal(read().plan.dashboard.features.publicDocs, false);
+  }));
+
+test("restore rejects an incomplete recipe before creating a Box", () =>
+  trial(({ dir, deploy, remove, read, save, fail }) => {
+    const { deploymentId } = deploy("--no-public-docs");
+    remove();
+    const state = read();
+    const saved = state.redis["mcp-box:{" + deploymentId + "}:deployment"];
+    const plan = JSON.parse(saved.plan);
+    delete plan.features.publicDocs;
+    saved.plan = JSON.stringify(plan);
+    save(state);
+    // Match the receipt so the schema check, not the integrity check, rejects it.
+    const path = join(dir, "recovery", deploymentId + ".json");
+    const receipt = JSON.parse(readFileSync(path, "utf8"));
+    receipt.hash = createHash("sha256").update(saved.plan).digest("hex");
+    writeFileSync(path, JSON.stringify(receipt));
+    assert.match(
+      fail("restore", "demo"),
+      /Invalid deployment recovery configuration/,
+    );
+    assert.equal(read().created, state.created);
+  }));
+
+test("token validates the private preview and never prints credentials through JSON", () =>
+  trial(({ cwd, env, deploy, fail, read, save }) => {
+    const first = deploy();
+    env.MCP_BOX_TOKEN = "ignored-token-override";
+    const show = () =>
+      spawnSync(process.execPath, ["--import", fixture, cli, "token", "demo"], {
+        cwd,
+        env,
+        encoding: "utf8",
+      });
+    assert.match(fail("token", "demo"), /Omit --json/);
+    const result = show();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "preview-secret-" + first.id);
+    const state = read();
+    for (const preview of state.previews) preview.created_at++;
+    save(state);
+    assert.equal(show().stdout, "");
+    assert.match(show().stderr, /URL has changed/);
+  }));
+
+test("a removed link gives agents restore and fresh options and does not shadow the replacement", () =>
+  trial(({ deploy, remove, error, call, read, save }) => {
+    const first = deploy();
+    remove();
+    const hint = error("deploy");
+    assert.equal(hint.status, "needs-restore");
+    assert.ok(hint.action.includes(first.deploymentId));
+    assert.match(hint.fresh, /deploy --name/);
+    const state = read();
+    assert.equal(state.created, 1);
+    state.redis = {};
+    save(state);
+    const next = call("deploy", "--name", "new", "--dashboard-redis");
+    assert.equal(call("deploy", "--dry-run").id, next.id);
+  }));
+
+test("a healthy code update clears a previous discovery failure", () =>
+  trial(({ deploy, call, read, save }) => {
+    deploy();
+    save({ ...read(), discoveryFailed: true });
+    assert.equal(call("deploy").status, "connected");
+    assert.equal(read().discoveryFailed, false);
+  }));
+
+test("deploy --json previews and updates the exact local deployment without resending settings", () =>
+  trial(({ cwd, env, call, read, error }) => {
+    writeFileSync(join(cwd, "server.env"), "SERVER_KEY=env-secret-value");
+    const first = call(
+      "deploy",
+      "--dashboard-redis",
+      "--env-file",
+      "server.env",
+      "--rate-limit",
+      "7",
+    );
+    assert.equal(first.status, "connected");
+    const current = read();
+    writeFileSync(join(cwd, "changed.mjs"), "// new code");
+    const preview = call("deploy", "--dry-run");
+    assert.equal(preview.status, "preview");
+    assert.equal(preview.operation, "redeploy");
+    assert.equal(preview.id, first.id);
+    assert.equal(preview.fileCount, 3);
+    assert.deepEqual(read(), current);
+    const conflict = error("deploy", "--public");
+    assert.equal(conflict.status, "needs-selection");
+    assert.deepEqual(conflict.deployments, [first.name]);
+    assert.equal(
+      error("deploy", "--env-file", "server.env").status,
+      "needs-selection",
+    );
+    assert.equal(
+      call("deploy", "--name", "staging", "--dry-run").operation,
+      "deploy",
+    );
+    const key = env.UPSTASH_BOX_API_KEY;
+    env.UPSTASH_BOX_API_KEY = "other-account";
+    assert.match(error("deploy").error, /account and credentials/);
+    assert.deepEqual(read(), current);
+    env.UPSTASH_BOX_API_KEY = key;
+    const next = call("deploy");
+    assert.equal(next.redeployed, true);
+    for (const field of [
+      "id",
+      "deploymentId",
+      "url",
+      "dashboardUrl",
+      "docsUrl",
+    ])
+      assert.equal(next[field], first[field]);
+    const updated = read();
+    assert.equal(updated.created, 1);
+    assert.equal(updated.pauses, 1);
+    assert.match(updated.archive, /changed\.mjs/);
+    assert.doesNotMatch(updated.archive, /server\.env/);
+    assert.deepEqual(updated.redis, current.redis);
+    assert.deepEqual(updated.keys, ["SERVER_KEY"]);
+  }));
+
+test("an agent can preview without a login and gets a structured login action before provisioning", () =>
+  trial(({ env, call, error, read }) => {
+    assert.equal(error("deploy").action, "--dashboard-redis");
+    delete env.UPSTASH_BOX_API_KEY;
+    const preview = call("deploy", "--dry-run");
+    assert.equal(preview.status, "preview");
+    assert.equal(preview.operation, "deploy");
+    assert.equal(preview.dashboard.redisSource, "create");
+    assert.equal(
+      call("deploy", "--dry-run", "--redis-db", "selected").dashboard
+        .redisSource,
+      "database",
+    );
+    env.MCP_BOX_REDIS_DB = "saved";
+    assert.equal(call("deploy", "--dry-run").dashboard.redisSource, "database");
+    const login = error("deploy");
+    assert.equal(login.status, "needs-login");
+    assert.equal(login.action, "npx @upstash/mcp-box login");
+    assert.equal(read().created, 0);
+  }));
+
+test("an agent sees missing manifest variables without loading the project's .env", () =>
+  trial(({ cwd, call, error, read, save }) => {
+    writeFileSync(
+      join(cwd, "server.json"),
+      JSON.stringify({
+        packages: [
+          {
+            transport: { type: "streamable-http" },
+            environmentVariables: [
+              "PORT",
+              "HOST",
+              "MCP_BOX_ORIGIN",
+              "EXTRA",
+              "EXTRA",
+            ].map((name) => ({ name, isRequired: true })),
+          },
+        ],
+      }),
+    );
+    const preview = call("deploy", "--dry-run");
+    assert.equal(preview.transport, "http");
+    assert.deepEqual(preview.missing, ["EXTRA"]);
+    assert.deepEqual(preview.envKeys, []);
+    assert.match(preview.warnings.join(" "), /Skipped local \.env/);
+    assert.equal(
+      call("deploy", "--dry-run", "--env-file", ".env").missing,
+      undefined,
+    );
+    const blocked = error("deploy", "--public");
+    assert.equal(blocked.status, "needs-configuration");
+    assert.deepEqual(blocked.missing, ["EXTRA"]);
+    assert.equal(read().created, 0);
+    const result = call("deploy", "--dashboard-redis");
+    assert.equal(result.status, "needs-configuration");
+    assert.deepEqual(result.missing, ["EXTRA"]);
+    assert.equal(result.action, "npx @upstash/mcp-box dashboard server");
+    const updated = call("deploy");
+    assert.equal(updated.status, "needs-configuration");
+    assert.deepEqual(updated.missing, ["EXTRA"]);
+    assert.equal(updated.redeployed, true);
+    const before = read();
+    save({ ...before, badPendingOnce: true });
+    const rollback = error("deploy");
+    assert.match(rollback.error, /previous version.*waiting for settings/);
+    assert.doesNotMatch(rollback.error, /Could not verify rollback/);
+    assert.equal(read().init, before.init);
+    assert.deepEqual(read().plan.required, ["EXTRA"]);
+    assert.deepEqual(read().keys, []);
+  }));
+
+test("agent deploy detects built-in OAuth, respects stdio overrides and returns the client sign-in step", () =>
+  trial(({ cwd, call, error }) => {
+    writeFileSync(
+      join(cwd, "index.mjs"),
+      'withMcpAuth(handler, verify, { required: true, resourceMetadataPath: "/.well-known/oauth-protected-resource/mcp" });',
+    );
+    const preview = call("deploy", "--dry-run");
+    assert.equal(preview.transport, "http");
+    assert.equal(preview.auth, "server");
+    assert.equal(
+      call("deploy", "--transport", "stdio", "--dry-run").auth,
+      "bearer",
+    );
+    assert.match(
+      error(
+        "deploy",
+        "--oauth",
+        "clerk",
+        "--issuer",
+        "https://login.example.com",
+      ).error,
+      /already handles OAuth/,
+    );
+    const result = call("deploy", "--dashboard-redis");
+    assert.equal(result.status, "needs-authentication");
+    assert.equal(result.action, "npx @upstash/mcp-box tools server --login");
+  }));
 test("restore after CLI removal keeps stable identity, policies and hourly data with fresh URLs and credentials", () =>
   trial(({ dir, read, save, call, deploy, remove }) => {
     writeFileSync(

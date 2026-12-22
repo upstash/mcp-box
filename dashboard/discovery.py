@@ -20,6 +20,22 @@ def valid_name(value):
     return isinstance(value, str) and 0 < len(value) <= 512 and "\x00" not in value
 
 
+def input_type(spec):
+    if not isinstance(spec, dict):
+        return "any"
+    kind = spec.get("type")
+    if isinstance(kind, str):
+        return kind
+    if not isinstance(kind, list):
+        variants = spec.get("anyOf", spec.get("oneOf"))
+        if not isinstance(variants, list):
+            return "any"
+        kind = [v.get("type") if isinstance(v, dict) else None for v in variants]
+    if not all(isinstance(v, str) for v in kind):
+        return "any"
+    return " | ".join(dict.fromkeys(v for v in kind if v != "null")) or "any"
+
+
 def fingerprint(*values):
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
@@ -62,15 +78,21 @@ class Scan:
                 for key, spec in schema["properties"].items():
                     if not isinstance(key, str):
                         continue
-                    kind = spec.get("type") if isinstance(spec, dict) else None
-                    fields.append(
-                        {
-                            "name": key,
-                            "type": kind if isinstance(kind, str) else "any",
-                            "required": key in required,
-                        }
+                    field = {
+                        "name": key,
+                        "type": input_type(spec),
+                        "required": key in required,
+                    }
+                    detail = spec.get("description") if isinstance(spec, dict) else None
+                    if isinstance(detail, str) and detail:
+                        field["description"] = detail[:MAX_DESCRIPTION]
+                    fields.append(field)
+                    self.size += (
+                        len(key)
+                        + len(field["type"])
+                        + len(field.get("description", ""))
+                        + 128
                     )
-                    self.size += len(key) + len(fields[-1]["type"]) + 128
                     if self.size > MAX_MESSAGE:
                         raise ValueError("Tool inventory too large")
             self.inputs[name] = fields
@@ -106,16 +128,9 @@ class Scan:
 
 def read_catalog(value):
     """Validate an entire saved list before applying any of it to the dashboard."""
-    legacy = isinstance(value, list)
-    if legacy:
-        seen, names = value
-        if not isinstance(names, list):
-            raise ValueError("Invalid tool names")
-        tools = [[name, "", []] for name in names]
-    elif isinstance(value, dict) and value.get("version") == 2:
-        seen, tools = value["seen"], value["tools"]
-    else:
+    if not isinstance(value, dict) or value.get("version") != 2:
         raise ValueError("Unknown catalog format")
+    seen, tools = value["seen"], value["tools"]
     if type(seen) is not int or not 0 <= seen < 2**63 or not isinstance(tools, list):
         raise ValueError("Invalid catalog")
     rows = {}
@@ -137,14 +152,16 @@ def read_catalog(value):
         for field in inputs:
             if (
                 not isinstance(field, dict)
-                or field.keys() != {"name", "type", "required"}
+                or field.keys() - {"description"} != {"name", "type", "required"}
+                or not isinstance(field.get("description", ""), str)
+                or len(field.get("description", "")) > MAX_DESCRIPTION
                 or not isinstance(field["name"], str)
                 or not isinstance(field["type"], str)
                 or type(field["required"]) is not bool
             ):
                 raise ValueError("Invalid catalog input")
         rows[name] = (name, description, seen, json.dumps(inputs))
-    return seen, rows, legacy
+    return seen, rows
 
 
 class Tracker:

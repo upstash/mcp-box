@@ -139,7 +139,12 @@ export function review(
       ["Dashboard", selected || "Tool inventory only"],
       ["Rate limit", rateLimit ? `${rateLimit} calls/min` : undefined],
       ["Disabled tools", disabled.length ? disabled.join(", ") : undefined],
-      ["Admin access", "CLI sign-in"],
+      [
+        "Access",
+        features.publicDocs === false
+          ? "Private dashboard and tool docs"
+          : "Private dashboard · Public tool docs",
+      ],
       ["Redis", redis],
     ],
     (process.stdout.columns || Infinity) - 10,
@@ -190,14 +195,11 @@ export function deploymentSummary(result: {
         : result.tools !== undefined
           ? `${result.tools} discovered`
           : result.auth === "server"
-            ? `Sign in to load tools and docs with mcp-box tools ${result.name} --login`
+            ? `Sign in to load tools and docs with npx @upstash/mcp-box tools ${result.name} --login`
             : undefined,
     ],
     ["Registration", result.registration],
     ["Missing settings", result.missing?.join(", ") || undefined],
-    ["Deployment ID", result.deploymentId],
-    ["Box ID", result.id],
-    ["Redis ID", result.redisId],
   ]);
   const links = fields([
     ["MCP server", result.url],

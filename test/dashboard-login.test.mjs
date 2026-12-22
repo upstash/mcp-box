@@ -1,3 +1,4 @@
+import { dashboardLogin } from "./fixtures/dashboard.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -9,8 +10,9 @@ import { clean } from "../dist/diagnostics.js";
 import { redisConfig } from "../dist/dashboard.js";
 import {
   dashboardLink,
+  withDashboardSession,
   deploymentOwner,
-  initializeOwner,
+  ownerId,
   lockDeployment,
   reserveDatabase,
   releaseDatabase,
@@ -19,14 +21,14 @@ import {
 const redis = redisConfig("https://fixture.upstash.io", "fake-redis-write");
 const id = "box_fixture";
 const login = {
-  name: "demo",
-  auth: "cli",
+  ...dashboardLogin,
   upstashAuth: "oauth",
-  createdAt: 123,
-  url: "https://admin.example.invalid",
   redisId: "redis-id",
   redisUrl: redis.url,
 };
+
+const prefix = "mcp-box:{" + login.deploymentId + "}:";
+const authPrefix = prefix + "auth:" + login.sessionId + ":";
 
 test("owner links bind the original account, team, preview and Redis without recording the secret", async (t) =>
   withTemp(async (dir) => {
@@ -79,13 +81,12 @@ test("owner links bind the original account, team, preview and Redis without rec
         assert.equal(headers.get("authorization"), "Bearer fake-redis-write");
         const args = JSON.parse(init.body);
         writes.push(args);
-        const key = "mcp-box:{box_fixture}:owner";
-        if (args[0] === "HSETNX") {
-          assert.deepEqual(args.slice(1, 3), [key, "owner"]);
-          owner = args[3];
+        const key = prefix + "owner";
+        assert.equal(args[0], "EVAL");
+        if (args[2] === 1) {
+          assert.equal(args[4], owner + "|owner");
           return Response.json({ result: 1 });
         }
-        assert.equal(args[0], "EVAL");
         assert.equal(args[3], key);
         assert.match(args[1], /'EX',60,'NX'/);
         return Response.json({ result: Number(args[5] === owner) });
@@ -105,28 +106,40 @@ test("owner links bind the original account, team, preview and Redis without rec
           assert.fail("unexpected request " + url.pathname);
       }
     });
-    await initializeOwner(id, login, await deploymentOwner("oauth"), redis);
-    const issue = (target = "dashboard") => dashboardLink(id, login, target);
-    for (const target of ["dashboard", "docs"]) {
-      const link = new URL(await issue(target));
-      assert.equal(link.origin, login.url);
-      assert.equal(link.pathname, "/login");
-      assert.equal(link.search, "");
-      const secret = new URLSearchParams(link.hash.slice(1)).get(target);
-      assert.match(secret, /^[\w-]{43}$/);
-      assert.equal(
-        writes.at(-1)[4],
-        "mcp-box:{box_fixture}:link:" +
-          createHash("sha256").update(secret).digest("hex"),
-      );
-      assert.ok(!JSON.stringify(writes).includes(secret));
-      assert.ok(!clean(link.href).includes(secret));
-    }
+    owner = ownerId(id, login, await deploymentOwner("oauth"));
+    const issue = () => dashboardLink(id, login);
+    const link = new URL(await issue());
+    assert.equal(link.origin, login.url);
+    assert.equal(link.pathname, "/login");
+    assert.equal(link.search, "");
+    const secret = new URLSearchParams(link.hash.slice(1)).get("dashboard");
+    assert.match(secret, /^[\w-]{43}$/);
+    assert.equal(
+      writes.at(-1)[4],
+      authPrefix + "link:" + createHash("sha256").update(secret).digest("hex"),
+    );
+    assert.ok(!JSON.stringify(writes).includes(secret));
+    assert.ok(!clean(link.href).includes(secret));
     assert.doesNotMatch(
       JSON.stringify(writes),
       /@example\.com|fake-access|fake-redis-write/,
     );
+    await withDashboardSession(id, login, async (cookie) => {
+      const token = cookie.slice("__Host-mcpbox=".length);
+      assert.equal(
+        writes.at(-1)[4],
+        authPrefix +
+          "session:" +
+          createHash("sha256").update(token).digest("hex"),
+      );
+      assert.ok(!clean(cookie).includes(token));
+    });
+    assert.equal(writes.at(-1)[3], writes.at(-2)[4]);
     account.team_id = "wrong";
+    await assert.rejects(
+      withDashboardSession(id, login, async () => assert.fail("wrong team")),
+      /access denied/,
+    );
     await assert.rejects(issue(), /access denied/);
     account.team_id = "team";
     account.email = "other@example.com";
@@ -160,17 +173,13 @@ test("redeployment enforces owner, database and single-writer leases and cannot 
     UPSTASH_REDIS_REST_TOKEN: "fake-redis-write",
   };
   const record = { ...login, upstashAuth: "box-api-key", redisId: undefined };
-  const prefix = "mcp-box:{box_fixture}:";
+
   let owner, held;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(url, redis.url);
     const args = JSON.parse(init.body);
     const respond = (result) => Response.json({ result });
     const key = prefix + "redeploy";
-    if (args[0] === "HSETNX") {
-      owner = args[3];
-      return respond(1);
-    }
     if (args[0] === "HGET") {
       assert.deepEqual(args.slice(1), [prefix + "owner", "owner"]);
       return respond(owner ?? null);
@@ -190,7 +199,7 @@ test("redeployment enforces owner, database and single-writer leases and cannot 
     return respond("OK");
   });
   await assert.rejects(lockDeployment(id, record), /owner/);
-  await initializeOwner(id, record, "automation", redis);
+  owner = ownerId(id, record, "automation");
   await assert.rejects(
     lockDeployment(id, { ...record, url: "https://other.invalid" }),
     /owner/,

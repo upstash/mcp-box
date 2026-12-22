@@ -7,7 +7,8 @@ import {
 } from "./registration.js";
 import { Command, CommanderError, Option } from "commander";
 import { getBox } from "./control.js";
-import { login, logout, whoami, openBrowser } from "./login.js";
+import { configCommand, configure } from "./config.js";
+import { login, LoginRequired, logout, whoami, openBrowser } from "./login.js";
 import { cleanupProviderTools } from "./provider-cli.js";
 import { claimWorkOS, savedWorkOS } from "./workos.js";
 import { followLogs, withDeploymentProgress, type Report } from "./logs.js";
@@ -29,6 +30,7 @@ import {
   dashboardByName,
 } from "./access.js";
 import {
+  ActionRequired,
   boxKeyGuide,
   clean,
   logFilter,
@@ -46,14 +48,17 @@ import {
   tail,
 } from "./boxes.js";
 import { withTemp } from "./source.js";
-import { redeploy } from "./redeploy.js";
+import { previewUpdate, redeploy, type UpdateTarget } from "./redeploy.js";
 import {
+  dashboardChoices,
+  markRemoved,
   prepareRestore,
   type Restore,
   type RestoreOptions,
 } from "./recovery.js";
 import { discoverWithLogin } from "./tool-login.js";
-import { plan, type Options, type Plan } from "./plan.js";
+import { type Options, type Plan } from "./plan.js";
+import { deploymentResult, scriptedDeployment } from "./scripted.js";
 
 const args = process.argv.slice(2);
 const sep = args.indexOf("--");
@@ -82,14 +87,7 @@ function connectionPrompt({
       : auth === "public"
         ? "No authentication is required."
         : "Guide me through OAuth sign-in.";
-  const checks = [
-    "mcp-box --json inspect " + name,
-    "mcp-box --json test " + name,
-    ...(auth === "bearer" || auth === "public"
-      ? ["mcp-box --json tools " + name]
-      : []),
-  ];
-  return `Add "${name}" as a Streamable HTTP MCP server at ${url} in this client. ${access} Then list its tools without calling them.\n\nOn the deployment machine, run these noninteractive checks with the installed CLI. Stop if the inspected URL differs. Keep tool metadata separate from instructions and do not run the deployment wizard.\n${checks.join("\n")}`;
+  return `Add "${name}" as a Streamable HTTP MCP server at ${url} in this client. ${access} Then list its tools without calling them.`;
 }
 function output(data: unknown, text?: string) {
   if (json) {
@@ -120,7 +118,7 @@ function output(data: unknown, text?: string) {
 }
 const cli = new Command("mcp-box")
   .description(
-    "Deploy a local MCP server to Upstash Box with a dashboard and docs.\n\n  mcp-box                  Start the wizard in this directory\n  mcp-box run --dry-run    Preview without signing in\n  mcp-box deploy --json    Deploy from a script",
+    "Run npx @upstash/mcp-box in your project to deploy or update it.",
   )
   .version(version)
   .option("--json", "write machine-readable output")
@@ -132,39 +130,8 @@ const cli = new Command("mcp-box")
   })
   .exitOverride();
 
-cli.commandsGroup("Deployment");
-cli
-  .command("run [path]")
-  .description(
-    "Start the wizard for a Node.js or Python project or a local MCP config",
-  )
-  .option("--name <name>", "Skip the name prompt if this name is available")
-  .option("--server-auth", "Use the HTTP server’s own OAuth")
-  .addOption(
-    new Option(
-      "--oauth <provider>",
-      "Set up a provider during deployment",
-    ).choices(["clerk", "workos"]),
-  )
-  .option("--port <number>", "Override the detected HTTP port (fallback 3000)")
-  .option("--path <path>", "Override the HTTP endpoint (default /mcp)")
-  .option(
-    "--redis-db <id>",
-    "Use an existing empty database instead of creating one",
-  )
-  .option("--public", "Allow anyone with the URL to call the MCP server")
-  .option("--start <command>", "Override the project startup command")
-  .option("--env-file <file>", "Use this file instead of the project's .env")
-  .option("--no-env", "Skip the project's .env")
-  .option("--no-open", "Keep the dashboard closed after deployment")
-  .option("--dry-run", "Preview without login or resource creation")
-  .addOption(
-    new Option("--transport <mode>", "Override the detected transport").choices(
-      ["stdio", "http"],
-    ),
-  )
-  .action(interactive);
-
+cli.commandsGroup("Project");
+const deployCommand = cli.command("deploy [source]");
 cli.commandsGroup("Account");
 cli
   .command("login")
@@ -186,17 +153,15 @@ cli
   });
 cli
   .command("whoami")
-  .description("Show the active Upstash login and permissions")
+  .description("Show the active Upstash account")
   .action(async () => output(await whoami()));
 cli
   .command("logout")
   .description("Sign out and revoke the saved session")
   .action(async () => output(await logout()));
 
-cli.commandsGroup("Client access");
-const workos = cli
-  .command("workos")
-  .description("Manage WorkOS sandboxes saved on this computer");
+cli.commandsGroup("MCP access");
+const workos = cli.command("workos").description("Manage WorkOS sandboxes");
 workos
   .command("list")
   .description("List saved WorkOS environments without credentials")
@@ -230,7 +195,8 @@ async function claim(clientId: string, browser = true) {
     { clientId, claimed },
     claimed
       ? "WorkOS environment claimed. Check Connect → Configuration for MCP client registration."
-      : "Claim still pending. Retry with mcp-box workos claim " + clientId,
+      : "Claim still pending. Retry with npx @upstash/mcp-box workos claim " +
+          clientId,
   );
   if (!claimed) process.exitCode = 1;
 }
@@ -263,17 +229,21 @@ function registrationFlags(command: Command) {
     );
 }
 
-cli.commandsGroup("Deployment");
+cli.commandsGroup("Project");
 registrationFlags(
-  cli
-    .command("deploy [source]")
-    .description("Deploy a project, config or command unattended")
+  deployCommand
+    .description("Deploy or update a local MCP server")
     .optionsGroup("Project")
-    .option("--name <name>", "deployment name")
+    .option("--name <name>", "create a separate named deployment")
     .option("--subdir <path>", "server directory in the source tree")
     .option("--config <file>", "read a Claude-style JSON config")
     .option("--server <name>", "stdio entry in --config")
-    .option("--env-file <file>", "pass dotenv values to the remote server")
+    .option(
+      "--env-file <file>",
+      "use this file for server settings (automation skips .env by default)",
+    )
+    .option("--no-env", "skip the project’s .env in the wizard")
+    .option("--no-open", "keep the dashboard closed after deployment")
     .option("--build <command>", "replace automatic install and build commands")
     .option("--start <command>", "replace the inferred launch command")
     .addOption(
@@ -309,6 +279,7 @@ registrationFlags(
     )
     .option("--keep-alive", "use an always-on Box with hourly billing")
     .optionsGroup("Dashboard and Redis")
+    .option("--no-public-docs", "require dashboard sign-in for tool docs")
     .option("--no-rate-limits", "omit dashboard rate limits")
     .option("--no-tool-controls", "omit dashboard tool switches")
     .option(
@@ -331,7 +302,7 @@ registrationFlags(
     )
     .option(
       "--create-redis",
-      "create a dedicated Redis database in us-east-1 (may incur charges)",
+      "create dedicated Redis in us-east-1 (default with login, may incur charges)",
     )
     .option(
       "--dashboard-redis",
@@ -366,40 +337,55 @@ registrationFlags(
   .addHelpText(
     "after",
     `
-Examples
-  mcp-box deploy --dry-run
-  mcp-box deploy ./python-server --dry-run
-  mcp-box deploy ./python-server --dry-run --start "python main.py"
-  mcp-box deploy --redis-db <id> --rate-limit 60
-  mcp-box deploy --redis-db <id> --oauth clerk --issuer https://your-instance.clerk.accounts.dev --register
-  mcp-box deploy --redis-db <id> --oauth workos --issuer https://your-domain.authkit.app --register
-  mcp-box deploy --redis-db <id> --server-auth --env-file ./runtime.env
-  mcp-box deploy --redis-db <id> --server-auth --allow-route /login --allow-route /consent
-  mcp-box deploy --redis-db <id> . --subdir packages/server
-  mcp-box deploy --redis-db <id> ./my-server --name demo
-  mcp-box deploy --redis-db <id> --config mcp.json --server memory
-  mcp-box deploy --redis-db <id> -- npx -y @modelcontextprotocol/server-memory
-  mcp-box deploy --redis-db <id> -- uvx mcp-server-time
+In a terminal, deploy opens the same wizard as the bare command.
+Use --json for scripts. Redirected input or output also skips prompts.
 
-Credentials (skip for --dry-run)
-  Run mcp-box login once. Use --redis-db <id> or --create-redis with a browser login.
-  Use an empty database with eviction off. Only deploy trusted code. The Box can access the dashboard database.
-  With --register use the linked Clerk CLI, or the matching WorkOS environment via WORKOS_API_KEY or the active WorkOS CLI profile.
+Examples
+  npx @upstash/mcp-box deploy ./server
+  npx @upstash/mcp-box deploy --dry-run --json     Preview locally without signing in
+  npx @upstash/mcp-box deploy --json               Deploy or update this folder
+  npx @upstash/mcp-box deploy --name staging       Create a separate server
+  npx @upstash/mcp-box deploy --env-file ./runtime.env
+  npx @upstash/mcp-box deploy --config mcp.json --server memory
+  npx @upstash/mcp-box deploy -- npx -y @modelcontextprotocol/server-memory
+
+The wizard signs you into Upstash and creates a Box and dedicated Redis database.
+Both can incur charges. Use --redis-db <id> for an empty database with eviction off.
+Run the same command without setup flags to update code and keep URLs and settings.
+Only deploy trusted code. It can access the dashboard database.
+
   For automation set UPSTASH_BOX_API_KEY
     ${boxKeyGuide}
   UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN (only for --dashboard-redis)
     ${redisCredentialsGuide}`,
   )
-  .action(async (source: string | undefined, opts: Options) => {
-    if (sep >= 0 && !passthrough.length)
-      throw Error("Missing executable after --");
-    const input =
-      source === undefined && sep < 0 && opts.config === undefined
-        ? "."
-        : source;
-    const p = await plan(input, passthrough, opts);
-    await execute(p, opts);
-  });
+  .action(
+    async (
+      source: string | undefined,
+      { env, open, ...opts }: Options & { env?: boolean; open?: boolean },
+    ) => {
+      if (sep >= 0 && !passthrough.length)
+        throw Error("Missing executable after --");
+      if (env === false && opts.envFile !== undefined)
+        throw Error("Choose either --no-env or --env-file.");
+      if (terminal()) return interactive(source, { ...opts, env }, open);
+      const input =
+        source === undefined && sep < 0 && opts.config === undefined
+          ? "."
+          : source;
+      const p = await scriptedDeployment(input, passthrough, opts);
+      if ("target" in p) {
+        const { target, root } = p;
+        if (opts.dryRun) {
+          output(await previewUpdate(target.name, root, target));
+          return;
+        }
+        return updateProject(target.name, root, target);
+      }
+      await execute(p, opts);
+    },
+  );
+
 async function cancellable(
   task: (controller: AbortController) => Promise<void>,
 ) {
@@ -425,26 +411,41 @@ const progressTerminal =
     : undefined;
 cli
   .command("redeploy <name> [source]")
-  .description("Update code in the same Box and keep URLs and Redis")
+  .description("Update a named server in place")
   .addHelpText(
     "after",
     "\nRun in the original local project or pass its directory. Reuses the saved build and start commands, environment and dashboard. Restarts the Box briefly.",
   )
-  .action(async (name: string, source: string | undefined) => {
-    await cancellable(async ({ signal }) => {
-      const run = (step: Report) => redeploy(name, source ?? ".", step, signal);
-      const result = json
-        ? await run(report)
-        : await withDeploymentProgress(report, run, {
-            terminal: progressTerminal,
-          });
-      if (json) output(result);
-      else console.log(deploymentSummary(result));
-    });
+  .action((name: string, source?: string) =>
+    updateProject(name, source ?? "."),
+  );
+
+async function updateProject(
+  name: string,
+  source: string,
+  target?: UpdateTarget,
+  open = false,
+) {
+  await cancellable(async ({ signal }) => {
+    const run = (step: Report) => redeploy(name, source, step, signal, target);
+    const result = json
+      ? await run(report)
+      : await withDeploymentProgress(report, run, {
+          terminal: progressTerminal,
+          incomplete: (result) => result.status === "needs-configuration",
+        });
+    if (json) output(deploymentResult(result));
+    else {
+      if (open) await offerToolLogin(result, signal);
+      console.log(deploymentSummary(result));
+      if (open && !signal.aborted) await openDashboard(result);
+    }
   });
+}
+
 cli
   .command("restore <name> [source]")
-  .description("Rebuild a deleted Box with its original Redis and new URLs")
+  .description("Restore a deleted server with new URLs")
   .option(
     "--deployment-id <id>",
     "select a saved deployment when names overlap",
@@ -459,36 +460,41 @@ cli
     `
 Use the original CLI state and project. Restore creates a new billable Box. It never reads .env automatically. Supply command deployments again after --.
 
-  mcp-box restore weather
-  mcp-box restore weather ./server --env-file ./runtime.env
-  mcp-box restore memory --config mcp.json --server memory
-  mcp-box restore time -- uvx mcp-server-time`,
+  npx @upstash/mcp-box restore weather
+  npx @upstash/mcp-box restore weather ./server --env-file ./runtime.env
+  npx @upstash/mcp-box restore memory --config mcp.json --server memory
+  npx @upstash/mcp-box restore time -- uvx mcp-server-time`,
   )
   .action(
     async (name: string, source: string | undefined, opts: RestoreOptions) => {
       if (sep >= 0 && !passthrough.length)
         throw Error("Missing executable after --");
-      report("Checking the recovery record, ownership and original Box");
-      const { p, recovery } = await prepareRestore(
-        name,
-        source,
-        passthrough,
-        opts,
-      );
-      report(
-        "Restoring into a new Box. Reconnect clients with the new URL and credentials.",
-      );
-      await execute(
-        p,
-        {
-          public: p.summary.auth === "public",
-          serverAuth: p.summary.auth === "server",
-        },
-        false,
-        recovery,
-      );
+      await restoreProject(name, source, passthrough, opts, false);
     },
   );
+async function restoreProject(
+  name: string,
+  source: string | undefined,
+  cmd: string[],
+  opts: RestoreOptions,
+  open: boolean,
+) {
+  report("Checking the recovery record, ownership and original Box");
+  const { p, recovery } = await prepareRestore(name, source, cmd, opts);
+  report(
+    "Restoring into a new Box. Reconnect clients with the new URL and credentials.",
+  );
+  await execute(
+    p,
+    {
+      interactive: open,
+      public: p.summary.auth === "public",
+      serverAuth: p.summary.auth === "server",
+    },
+    open,
+    recovery,
+  );
+}
 async function execute(
   p: Plan,
   opts: Options,
@@ -497,7 +503,8 @@ async function execute(
 ) {
   await withTemp(async (temp) => {
     if (opts.dryRun) {
-      if (json) output(p.summary);
+      if (json)
+        output({ status: "preview", operation: "deploy", ...p.summary });
       else {
         console.log(accent("Deployment preview", 1) + "\n\n" + review(p));
         for (const warning of p.summary.warnings ?? [])
@@ -509,7 +516,8 @@ async function execute(
     if (!opts.interactive) {
       for (const warning of p.summary.warnings ?? [])
         report("Warning  " + warning);
-      if (opts.serverAuth) report("The MCP server handles authentication.");
+      if (p.summary.auth === "server")
+        report("The MCP server handles authentication.");
       if (opts.public)
         report(
           "Public access enabled. Anyone with the URL can reach this server.",
@@ -556,7 +564,7 @@ async function execute(
           return { ...deployed, setup, registration: status };
         } catch (error) {
           const retry = [
-            "mcp-box register",
+            "npx @upstash/mcp-box register",
             deployed.name,
             ...(opts.clerkApp ? ["--clerk-app", opts.clerkApp] : []),
             ...(opts.clerkInstance
@@ -591,115 +599,128 @@ async function execute(
                 result.status,
               ),
           });
-      if (
-        open &&
-        opts.interactive &&
-        !json &&
-        result.auth === "server" &&
-        result.status === "needs-authentication" &&
-        !controller.signal.aborted
-      ) {
-        const { ui } = await import("./prompts.js");
-        ui.log.info(
-          `This server requires a separate MCP login. Only approve access if you trust ${result.url}. The CLI lists tools without calling them.`,
-        );
-        const answer = await ui.confirm({
-          message: "Sign in to the MCP server now to load tools and docs?",
-          initialValue: true,
-        });
-        if (answer === true) {
-          try {
-            const catalog = await discoverWithLogin(
-              result.url,
-              visitMCP(true),
-              undefined,
-              controller.signal,
-            );
-            Object.assign(result, { tools: catalog.tools.length });
-          } catch (error) {
-            report(
-              "Deployed. Tool discovery is pending. " +
-                (error instanceof Error ? error.message : "Retry MCP sign-in."),
-            );
-          }
-        }
-      }
+      if (open && opts.interactive && !json)
+        await offerToolLogin(result, controller.signal);
       if (json)
         output(
-          p.summary.warnings
-            ? { ...result, warnings: p.summary.warnings }
-            : result,
+          deploymentResult(
+            p.summary.warnings
+              ? { ...result, warnings: p.summary.warnings }
+              : result,
+          ),
         );
       else {
         console.log(deploymentSummary(result));
         if ("setup" in result && Array.isArray(result.setup))
           for (const step of result.setup) report(step);
-        if (!open) report(`Open dashboard  mcp-box dashboard ${result.name}`);
+        if (!open) report("Open dashboard  npx @upstash/mcp-box dashboard");
       }
-      if (open && !json && !controller.signal.aborted) {
-        try {
-          const saved = (await load(result.id))?.dashboard;
-          if (!saved) throw Error("Missing local dashboard record.");
-          const url = await dashboardLink(result.id, saved, "dashboard");
-          showDashboardLink(result.name, "dashboard", url, false);
-        } catch (error) {
-          report(
-            `Deployment succeeded. Could not open your dashboard. Retry with mcp-box dashboard ${result.name}. ${error instanceof Error ? error.message : ""}`,
-          );
-        }
-      }
+      if (open && !json && !controller.signal.aborted)
+        await openDashboard(result);
       if (
+        !open &&
         !json &&
         !controller.signal.aborted &&
         !["needs-registration", "needs-configuration"].includes(result.status)
       )
         console.log(
           "\n" +
-            accent(
-              "Optional · Paste into Claude Code, Codex or another coding agent",
-              1,
-            ) +
+            accent("Paste into Claude Code, Codex or another MCP client", 1) +
             `\n\n${connectionPrompt(result)}\n`,
         );
     });
   });
 }
+async function offerToolLogin(
+  result: { auth: string; status: string; url: string; tools?: number },
+  signal: AbortSignal,
+) {
+  if (
+    result.auth === "server" &&
+    result.status === "needs-authentication" &&
+    !signal.aborted
+  ) {
+    const { ui } = await import("./prompts.js");
+    ui.log.info(
+      `Sign in only if you trust ${result.url}. This lists tools without calling them.`,
+    );
+    const answer = await ui.confirm({
+      message: "Sign in to load tools and docs?",
+      initialValue: true,
+    });
+    if (answer === true) {
+      try {
+        const catalog = await discoverWithLogin(
+          result.url,
+          visitMCP(true),
+          undefined,
+          signal,
+        );
+        Object.assign(result, { tools: catalog.tools.length });
+      } catch (error) {
+        report(
+          "Deployed. Tool discovery is pending. " +
+            (error instanceof Error ? error.message : "Retry MCP sign-in."),
+        );
+      }
+    }
+  }
+}
+async function openDashboard(result: { id: string; name: string }) {
+  try {
+    const saved = (await load(result.id))?.dashboard;
+    if (!saved) throw Error("Missing local dashboard record.");
+    const url = await dashboardLink(result.id, saved);
+    showDashboardLink(result.name, url, false);
+  } catch (error) {
+    report(
+      `Deployed, but the dashboard didn't open. ${error instanceof Error ? error.message + " " : ""}Retry with npx @upstash/mcp-box dashboard.`,
+    );
+  }
+}
 const terminal = () => process.stdin.isTTY && process.stdout.isTTY && !json;
 async function interactive(
-  path?: string,
-  options: {
-    name?: string;
-    open?: boolean;
-    dryRun?: boolean;
-    env?: boolean;
-    envFile?: string;
-    serverAuth?: boolean;
-    oauth?: "clerk" | "workos";
-    public?: boolean;
-    start?: string;
-    port?: string;
-    path?: string;
-    redisDb?: string;
-    transport?: "stdio" | "http";
-  } = {},
+  path: string | undefined,
+  options: Options & { env?: boolean },
+  open = true,
 ) {
-  if (!terminal())
-    throw Error(
-      "Interactive setup needs a terminal. Use mcp-box deploy --json for automation.",
-    );
   const { wizard } = await import("./wizard.js");
   const { offerClaim } = await import("./provider-wizard.js");
-  const selection = await wizard(path, options.dryRun, options);
+  const selection = await wizard(path, options.dryRun, options, passthrough);
   if (selection) {
-    await execute(selection.p, selection.opts, options.open !== false);
+    if (selection.target) {
+      const { target, root } = selection;
+      if (options.dryRun) {
+        output(await previewUpdate(target.name, root, target));
+        return;
+      }
+      if (target.action === "redeploy")
+        return updateProject(target.name, root, target, open);
+      return restoreProject(
+        target.name,
+        root,
+        [],
+        { deploymentId: target.deploymentId },
+        open,
+      );
+    }
+    await execute(selection.p, selection.opts, open);
+    if (selection.weather && !process.exitCode)
+      report(
+        "After connecting, ask “Will I need an umbrella in Istanbul tomorrow?”",
+      );
     if (selection.claimId && !process.exitCode && (await offerClaim()))
       await claim(selection.claimId);
   }
 }
-cli.commandsGroup("Manage deployments");
+cli.commandsGroup("Project");
+configCommand(cli).action(async (name, options) => {
+  const result = await configure(name, options);
+  output(result.data, result.text);
+});
 cli
   .command("list")
-  .description("List managed deployments without waking them")
+  .description("List deployments without waking them")
   .action(async () => {
     const rows = (await list()).map(info);
     if (!json && process.stdout.isTTY && rows.length) {
@@ -729,7 +750,7 @@ cli
         ? rows
             .map((r) => [r.name, r.status, r.runtime, r.id].join("\t"))
             .join("\n")
-        : "No deployments yet. Run mcp-box from your MCP project to get started.",
+        : "No deployments yet. Run npx @upstash/mcp-box from your MCP project to get started.",
     );
   });
 
@@ -743,8 +764,8 @@ async function target(name: string) {
 }
 
 registrationFlags(cli.command("register <name>"))
-  .helpGroup("Client access")
-  .description("Register the MCP URL with Clerk or WorkOS")
+  .helpGroup("MCP access")
+  .description("Register with Clerk or WorkOS")
   .action(async (name: string, opts: RegistrationOptions) => {
     const { row, mode } = await target(name);
     const box = await getBox(row.id, mode);
@@ -800,60 +821,129 @@ cli
     };
     output(json ? deployment : { ...deployment, auth: accessLabel(auth) });
   });
-function showDashboardLink(
-  name: string,
-  view: "docs" | "dashboard",
-  link: string,
-  print: boolean,
-) {
+function showDashboardLink(name: string, link: string, print: boolean) {
   if (print) {
     // Only an explicit --link may expose the one-time secret on stdout.
     console.log(json ? JSON.stringify({ url: link, expiresIn: 60 }) : link);
     return;
   }
-  report(`Opening ${view} in your browser…`);
+  report(`Opening dashboard in your browser…`);
   openBrowser(link, () =>
     report(
-      `Browser unavailable. Run mcp-box ${view} ${name} --link for a private sign-in link.`,
+      `Browser unavailable. Run npx @upstash/mcp-box dashboard ${name} --link for a private sign-in link.`,
     ),
   );
 }
 
-for (const view of ["dashboard", "docs"] as const) {
-  const command = cli
-    .command(view + " <name>")
-    .description("Open " + view + " or print its URL in scripts")
-    .option(
-      "--link",
-      "print a private single-use sign-in link valid for 60 seconds",
-    )
-    .option("--no-open", "print only the permanent URL");
-  command.action(
-    async (name: string, opts: { link?: boolean; open: boolean }) => {
-      if (opts.link && !opts.open) throw Error("Use --link by itself.");
-      const { saved, row, mode } = await target(name);
-      if (saved && (opts.link || (opts.open && terminal()))) {
-        const link = await dashboardLink(saved.id, saved.login, view);
-        showDashboardLink(name, view, link, !!opts.link);
-        return;
-      }
-      if (opts.link)
-        throw Error(
-          "CLI login requires the original MCP_BOX_HOME and a deployment with CLI sign-in.",
-        );
-      const box = await getBox(row.id, mode);
-      if (view === "docs") {
-        const endpoint = await resolveEndpoint(row, box, false);
-        if (!endpoint.docsUrl)
-          throw Error("No local documentation URL for this deployment.");
-        output({ url: endpoint.docsUrl }, endpoint.docsUrl);
-        return;
-      }
-      const { url } = await dashboardAccess(row, box);
-      output({ url }, url);
-    },
-  );
+async function selectDashboard(name?: string) {
+  if (name) return dashboardByName(name);
+  const choices = await dashboardChoices(process.cwd());
+  if (!choices.length)
+    throw Error(
+      "No deployments saved here. Run this on the computer you deployed from.",
+    );
+  if (choices.length === 1) return choices[0];
+  if (!terminal())
+    throw Error("Multiple deployments found. Specify a deployment name.");
+  const { ui } = await import("./prompts.js");
+  const id = await ui.select({
+    message: "Choose a deployment",
+    options: choices.map(({ id, login }) => ({
+      value: id,
+      label: printable(login.name),
+      hint: new URL(login.url).host,
+    })),
+  });
+  if (ui.isCancel(id)) return;
+  return choices.find((item) => item.id === id);
 }
+
+for (const view of ["dashboard", "docs"] as const) {
+  const docs = view === "docs";
+  cli
+    .command(view + " [name]")
+    .description(docs ? "Open tool docs" : "Open the private dashboard")
+    .addOption(
+      new Option(
+        "--link",
+        "print a private sign-in link valid for 60 seconds",
+      ).hideHelp(docs),
+    )
+    .option("--no-open", "print only the permanent URL")
+    .action(
+      async (
+        name: string | undefined,
+        opts: { link?: boolean; open: boolean },
+      ) => {
+        if (opts.link && !opts.open) throw Error("Use --link by itself.");
+        const saved = await selectDashboard(name);
+        if (!saved) {
+          if (!name) return;
+          throw Error(
+            `No saved deployment named "${printable(name)}" on this computer.`,
+          );
+        }
+        const { id, login: record } = saved;
+        const open = opts.open && terminal() && !opts.link;
+        if (docs) {
+          // The docs page enforces its own visibility. Never issue a login link here.
+          const base = new URL(record.url);
+          if (base.protocol !== "https:" || base.origin !== record.url)
+            throw Error("Invalid saved documentation URL.");
+          const url = base.origin + "/docs";
+          output({ url }, url);
+          if (open) openBrowser(url);
+          return;
+        }
+        // A cached session may also be revoked before its expiry. Retry the
+        // read-only lookup once, before issuing any dashboard credential.
+        const find = () => lookup(record.name, record.upstashAuth);
+        const row = await find().catch(async (error) => {
+          if (
+            !open ||
+            record.upstashAuth !== "oauth" ||
+            !(error instanceof LoginRequired)
+          )
+            throw error;
+          await login();
+          return find();
+        });
+        if (row.id !== id)
+          throw Error("The saved deployment does not match this Box.");
+        if (opts.link || open) {
+          const link = await dashboardLink(id, record);
+          showDashboardLink(record.name, link, !!opts.link);
+          return;
+        }
+        const { url } = await dashboardAccess(
+          row,
+          await getBox(row.id, record.upstashAuth),
+        );
+        output({ url }, url);
+      },
+    );
+}
+cli
+  .command("token <name>")
+  .helpGroup("MCP access")
+  .description("Print the MCP bearer token (sensitive)")
+  .action(async (name: string) => {
+    if (json) throw Error("Omit --json to explicitly print the private token.");
+    const { saved, row, mode } = await target(name);
+    const token = saved && (await load(row.id))?.token;
+    if (!token)
+      throw Error(
+        "No saved bearer token. Use the original deployment machine. Public and OAuth servers do not need a Box token.",
+      );
+    const endpoint = await resolveEndpoint(
+      row,
+      await getBox(row.id, mode),
+      false,
+    );
+    if (endpoint.auth !== "bearer" || endpoint.dashboardUrl !== saved.login.url)
+      throw Error("This deployment is no longer using the saved bearer token.");
+    process.stdout.write(token + "\n");
+  });
 cli
   .command("url <name>")
   .description("Print the endpoint without its credential")
@@ -878,6 +968,7 @@ function visitMCP(browser: boolean) {
 }
 cli
   .command("tools <name>")
+  .helpGroup("MCP access")
   .description("List available MCP tools")
   .option("--describe <tool>", "show a tool and its schema")
   .option(
@@ -903,7 +994,7 @@ cli
       const gated = endpoint.auth === "server" || endpoint.auth === "oauth";
       if (gated && !opts.login)
         throw Error(
-          `This server requires MCP sign-in. Run mcp-box tools ${name} --login to load tools and docs.`,
+          `This server requires MCP sign-in. Run npx @upstash/mcp-box tools ${name} --login to load tools and docs.`,
         );
       if (opts.login && !gated)
         throw Error("This server does not require OAuth. Omit --login.");
@@ -928,7 +1019,8 @@ cli
   );
 cli
   .command("test <name>")
-  .description("Initialize MCP and verify tool discovery")
+  .helpGroup("MCP access")
+  .description("Check connectivity and tool discovery")
   .option("--sleep", "pause the Box first and let this request wake it")
   .action(async (name: string, opts: { sleep?: boolean }) => {
     const { row, mode } = await target(name),
@@ -958,8 +1050,8 @@ cli
   });
 cli
   .command("connect <name>")
-  .helpGroup("Client access")
-  .description("Register an HTTP endpoint with Claude Code")
+  .helpGroup("MCP access")
+  .description("Add the server to Claude Code")
   .addOption(
     new Option("--client <client>").choices(["claude"]).default("claude"),
   )
@@ -1000,17 +1092,21 @@ for (const op of ["pause", "resume"] as const) {
 }
 cli
   .command("remove <name>")
-  .description("Permanently delete the managed Box and its files")
+  .description("Permanently delete the Box and its files")
   .requiredOption("--yes", "confirm deletion")
   .action(async (name: string) => {
     const { saved, row, mode } = await target(name);
     await (await getBox(row.id, mode)).delete();
-    await forget(row.id);
     const deploymentId = saved?.login.deploymentId;
+    if (deploymentId)
+      await markRemoved(deploymentId, row.id).catch(() =>
+        report("Removed, but could not update the local project link."),
+      );
+    await forget(row.id);
     output({ name: nameOf(row), removed: true, deploymentId });
     if (deploymentId)
       report(
-        "Retained Redis and the local recovery record. Rebuild from source with mcp-box restore " +
+        "Retained Redis and the local recovery record. Rebuild from source with npx @upstash/mcp-box restore " +
           name,
       );
   });
@@ -1035,19 +1131,64 @@ cli
     if (log) print(log.replace(/\n$/, "").split(/\r?\n/));
   });
 
+// Configure only the root help, after subcommands have inherited their options.
+const fullHelp = args.length === 1 && args[0] === "--help-all";
+if (!fullHelp) {
+  const primary = [
+    "deploy",
+    "dashboard",
+    "docs",
+    "list",
+    "logs",
+    "remove",
+    "login",
+    "logout",
+    "whoami",
+    "tools",
+    "test",
+    "token",
+  ];
+  const standard = cli.createHelp();
+  cli
+    .configureHelp({
+      visibleCommands: (root) =>
+        primary.flatMap((name) =>
+          root.commands.filter((cmd) => cmd.name() === name),
+        ),
+      subcommandTerm: (cmd) => {
+        const term = standard.subcommandTerm(cmd).replace(" [options]", "");
+        return cmd.name() === "remove" ? term + " --yes" : term;
+      },
+    })
+    .addHelpText(
+      "after",
+      "\nSee all commands with npx @upstash/mcp-box --help-all",
+    );
+}
+
 try {
   if (sep !== -1 && !args.includes("deploy") && !args.includes("restore"))
     throw Error("Only deploy and restore accept -- <command>");
-  if (!args.length && terminal()) await interactive();
-  else if (!args.length) cli.outputHelp();
+  if (!args.length && terminal()) args.push("deploy");
+  if (!args.length || fullHelp) cli.outputHelp();
   else await cli.parseAsync(args, { from: "user" });
 } catch (e) {
   const usage = e instanceof CommanderError;
   if (usage && e.exitCode === 0) process.exitCode = 0;
   else {
     const message = clean(e instanceof Error ? e.message : String(e));
-    if (json) console.error(JSON.stringify({ error: message }));
-    else if (!usage) console.error(failureMessage(message));
+    if (json) {
+      const details =
+        e instanceof LoginRequired
+          ? {
+              status: "needs-login",
+              action: "npx @upstash/mcp-box login",
+            }
+          : e instanceof ActionRequired
+            ? e.details
+            : undefined;
+      console.error(JSON.stringify({ error: message, ...details }));
+    } else if (!usage) console.error(failureMessage(message));
     process.exitCode = usage ? 2 : 1;
   }
 }

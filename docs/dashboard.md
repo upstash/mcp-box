@@ -1,65 +1,74 @@
 # Dashboard
 
-Every new deployment includes a dashboard and docs with CLI sign-in. The wizard deploys with all tools enabled, activity tracking on and no rate cap. Configure individual tools and limits on **Tools**. The deployment owner's **Settings** tab controls features, runtime variables and server restarts.
+Every deployment includes a private dashboard. The docs are public by default. The wizard deploys with all tools enabled, activity tracking on and no rate cap. Configure individual tools and limits on **Tools**. The deployment owner's **Settings** tab controls features, runtime variables and server restarts.
 
 Select **MCP Box** to return to Tools. Docs opens in the same dashboard and keeps your other tabs in place. The dashboard and sign-in screen follow your device’s light or dark appearance automatically. [Preview dark mode](assets/dashboard-dark.png).
 
-For scripts, `mcp-box deploy` enables all three features by default. Use the flags below to apply restrictions before the first request.
+After deployment, the owner can [manage settings from the CLI](operations.md#manage-an-existing-server). Run `npx @upstash/mcp-box config --json` to inspect them or `npx @upstash/mcp-box config --help` for options.
+
+For scripts, `npx @upstash/mcp-box deploy` enables these features by default. Use the flags below to apply restrictions before the first request.
 
 | Feature       | Configure at deploy time                                                                                    | Omit                 |
 | ------------- | ----------------------------------------------------------------------------------------------------------- | -------------------- |
-| Rate limits   | `--rate-limit 60` sets a server-wide limit. The default is unlimited. Set per-tool limits in the dashboard. | `--no-rate-limits`   |
+| Rate limits   | `--rate-limit 60` sets a server-wide limit. The default is unlimited. Set per-tool limits after deployment. | `--no-rate-limits`   |
 | Tool switches | Repeat `--disable-tool <exact-name>` to start with specific tools disabled.                                 | `--no-tool-controls` |
+| Public docs   | Share enabled tool names, descriptions and inputs without dashboard sign-in.                                | `--no-public-docs`   |
 | Activity      | Collect aggregate usage and recent calls.                                                                   | `--no-activity`      |
 
-The gateway rejects edits for hidden controls. The owner can re-enable them at any time. For the example below, run `mcp-box login` and set `MCP_BOX_REDIS_DB` to the ID of an empty, dedicated Redis database with eviction disabled.
+The gateway rejects edits for hidden controls. The owner can re-enable them at any time. For the example below, run `npx @upstash/mcp-box login` and set `MCP_BOX_REDIS_DB` to the ID of an empty, dedicated Redis database with eviction disabled.
 
 ```sh
-mcp-box deploy --name memory --redis-db "$MCP_BOX_REDIS_DB" --rate-limit 60 -- npx -y @modelcontextprotocol/server-memory@2.2.3
-mcp-box dashboard memory
-mcp-box docs memory
+npx @upstash/mcp-box deploy --name memory --redis-db "$MCP_BOX_REDIS_DB" --rate-limit 60 -- npx -y @modelcontextprotocol/server-memory@2.2.3
+npx @upstash/mcp-box dashboard memory
+npx @upstash/mcp-box docs memory
 ```
 
 ## Settings
 
 ![Environment settings for an MCP server waiting for two required variables](assets/environment.png)
 
-- **Environment** lists required names the wizard detects in a single-package `server.json`. If a variable is undeclared, add its name manually. Add, replace or remove variables individually. **Import .env** stages one nonempty `NAME=value` per line in the browser. Review names before saving, especially when importing personal credentials. Reserved deployment and process settings are rejected. Use a file dedicated to the server. Blank fields for saved values leave them unchanged.
+- **Environment** lists required names the wizard detects in a single-package `server.json`. If a variable is undeclared, add its name manually. Add, replace or remove variables individually. **Import .env** skips blank values and interprets `\n` inside double quotes as a line break. Single quotes preserve the literal text. Review names before saving, especially when importing personal credentials. Reserved deployment and process settings are rejected. Use a file dedicated to the server. Blank fields for saved values leave them unchanged.
 - **Save & restart** writes the values to an owner-readable file inside the Box, restarts the MCP process and refreshes tools for servers without built-in authentication. Saved values are never returned by the settings API. Code running in the Box can read the file. Runtime changes persist across sleep and code updates. Build commands do not receive these variables through the environment. During an in-place redeploy, trusted build scripts can still read the file.
-- **Features** controls activity collection and the availability of rate limits and tool switches. Clear active limits before hiding rate controls. Hiding switches preserves disabled tools. Stopping activity collection leaves earlier records to expire. Redis stores feature preferences with the deployment policy.
+- **Features** controls docs visibility, activity collection and the availability of rate limits and tool switches. Clear active limits before hiding rate controls. Hiding switches preserves disabled tools. Stopping activity collection leaves earlier records to expire. Redis stores feature preferences with the deployment policy.
 - **Authentication** describes the active sign-in method and offers a client setup prompt once the MCP is running. For a private deployment created by the wizard with a standard MCP path, select Clerk or WorkOS, enter an existing HTTPS issuer, optionally restrict the organization, and register the displayed URL as a resource with the provider. Use [provider registration](deployment.md#gateway-oauth) for the exact steps. **Apply & restart** checks discovery and signing keys before changing the listener. Switching to OAuth disables the original token endpoint. Switching back restores that endpoint and its original token. Update existing clients with the active URL. For built-in OAuth, the server continues to handle sign-in.
-- **Logs & restart** shows recent startup and tool discovery events. **Restart server** restarts the child process without rebuilding or changing the Box. Full process output may contain sensitive data and is available locally with `mcp-box logs <name>`.
+- **Logs & restart** shows recent startup and tool discovery events. **Restart server** restarts the child process without rebuilding or changing the Box. Full process output may contain sensitive data and is available locally with `npx @upstash/mcp-box logs <name>`.
 
-For a private wizard deployment, MCP Box reserves a separate gateway URL for OAuth so the provider can use the Authorization header. The inactive URL returns HTTP 404. Provider registration and account creation with local management credentials remain available through `run --oauth clerk` and `run --oauth workos`. Scripted deployments keep the authentication mode selected during deployment.
+For a private wizard deployment, MCP Box reserves a separate gateway URL for OAuth so the provider can use the Authorization header. The inactive URL returns HTTP 404. Provider registration and account creation with local management credentials remain available through `deploy --oauth clerk` and `deploy --oauth workos`. Scripted deployments keep the authentication mode selected during deployment.
 
 ## Sign-in and team access
 
-Run `mcp-box dashboard <name>` from your deployment machine. The CLI opens a [single-use owner link](deployment.md#dashboard-sign-in) that expires in 60 seconds. The permanent dashboard and docs URLs show sign-in instructions to visitors without a session. A secure, HTTP-only cookie lasts up to 24 hours. **Sign out** revokes that browser session.
+Run `npx @upstash/mcp-box dashboard` from your project folder. If you have several deployments, choose one. The CLI opens a [single-use owner link](deployment.md#dashboard-sign-in) that expires in 60 seconds. The dashboard shows sign-in instructions to visitors without a session. A secure, HTTP-only cookie lasts up to 24 hours. **Sign out** revokes that browser session.
 
 The [Team page](assets/team.png) at `/team` is available to the deployment owner. Search by label or filter by **Joined** and **Invited**. An accepted invitation records that the member joined, even after their session ends. An unclaimed invitation can already have expired.
 
 To invite a teammate, open **Team**, enter a label such as “Alex”, choose **Create invite link** and copy the link before leaving the page. Share it privately. **Anyone with the unused link can accept it.** The label helps you manage access and does not verify the recipient’s identity. The invitation expires in 24 hours and grants one 24-hour session after acceptance.
 
-Members can read docs, view activity and change enabled controls. Only the owner can invite and remove members. **Remove** revokes a member’s sessions. **Revoke link** cancels an unclaimed invitation. To renew access, remove the old entry and create a new invitation. Each deployment supports 100 entries and up to 60 invitations per hour. Dashboard membership grants no MCP credentials.
+Members can read docs, view activity and change enabled controls. Only the owner can invite and remove members. **Remove** revokes a member’s sessions. **Revoke link** cancels an unclaimed invitation. Choose **New link** to replace a pending invite or renew access. This signs the member out immediately and invalidates their previous invitation. Each deployment supports 100 entries and up to 60 invitations per hour. Dashboard membership grants no MCP credentials.
 
 ## Server docs
 
-The CLI prints a docs URL at `/docs` on the dashboard origin. Open it in your signed-in browser or run `mcp-box docs <name>`. It shows the MCP endpoint, authentication instructions, enabled tools, descriptions, input names and types, required fields and limits from the latest complete scan. After sleep, the dashboard and docs load the saved catalog from Redis. You can read these details without another MCP login. The dashboard still requires a valid dashboard session.
+Share the `/docs` URL printed at deployment or open it with `npx @upstash/mcp-box docs`. By default anyone with the link can read the [public reference](assets/docs.png) and its JSON catalog at `/api/docs`. The dashboard and MCP endpoint keep their own access controls.
+
+For private docs, use `npx @upstash/mcp-box deploy --no-public-docs` on the first deployment or turn off **Settings → Features → Public docs**. This requires a dashboard session for both the page and the API. The URL can still wake the Box. Turning off access cannot recall downloaded copies.
+
+The public catalog shows the MCP URL, how to connect, enabled tool descriptions, input names, descriptions and types, required fields and rate limits. The latest complete scan can come from an authenticated client. Keep sensitive data out of names and descriptions. Disabled tools, defaults, example values, usage and settings are excluded. After sleep, the gateway loads the saved catalog from Redis.
+
+A code update keeps the installed gateway. Deployments created with earlier gateways keep their original docs access rules.
 
 ### Connect an agent
 
-Choose **Copy agent prompt** in the header. The owner prompt includes the MCP URL, sign-in method and noninteractive checks with the installed `mcp-box` CLI. A member prompt uses the client’s own access. During setup the prompt helps diagnose the offline server. Review the prompt in [Docs](assets/docs.png) before sharing.
+Choose **Copy agent prompt** in the header. The owner prompt includes the MCP URL, sign-in method and noninteractive checks using `npx`. A member prompt uses the client’s own access. During setup the prompt helps diagnose the offline server. Visitors see a client setup prompt without owner commands.
 
 For a private deployment named `memory`, run these checks on the original deployment machine. Check the URL in the first response before continuing. Commands may wake the Box.
 
 ```sh
-mcp-box --json inspect memory
-mcp-box --json test memory
-mcp-box --json tools memory
-mcp-box --json tools memory --describe read_graph
+npx @upstash/mcp-box --json inspect memory
+npx @upstash/mcp-box --json test memory
+npx @upstash/mcp-box --json tools memory
+npx @upstash/mcp-box --json tools memory --describe read_graph
 ```
 
-OAuth deployments use the first two checks. A `needs-authentication` result means the server challenged the anonymous probe. Sign in through the client or run `mcp-box tools memory --login` interactively to refresh discovery.
+OAuth deployments use the first two checks. A `needs-authentication` result means the server challenged the anonymous probe. Sign in through the client or run `npx @upstash/mcp-box tools memory --login` interactively to refresh discovery.
 
 Select an enabled tool name on **Tools** to open its documentation. In **Docs**, search by tool name, description or input field. Expand an entry for input types and required fields. **Copy Markdown** and **Copy JSON** export the entire enabled catalog from the latest complete scan, even when search narrows the view. These summaries omit input defaults, examples, call arguments and credential records. Treat the names and descriptions as untrusted server data. Check them for sensitive content before sharing.
 
@@ -72,7 +81,7 @@ Search names and descriptions, filter by enabled status, or select a column head
 - **Latest list** shows the most recent complete tool list, including disabled tools, with the discovery time. The gateway waits for the last page before updating the dashboard. A successful empty list clears this view. A failed scan shows a warning and keeps the previous list.
 - **Other clients** shows additional tools from other saved client profiles. A client with a different login or capabilities may see different tools.
 - **Inactive** shows tools absent from all saved lists, with their last known discovery time. Settings apply across clients by tool name. Removing and restoring a tool preserves its settings. Turn a tool off to hide it from subsequent lists and reject direct calls with HTTP 403. Clients that cache tool lists may need to reconnect.
-- **Limits** apply to tool calls across all clients. Set an optional server limit with `--rate-limit` or in the dashboard. Click a tool’s limit to edit it independently. Both limits apply. A rejected request returns HTTP 429 and a `Retry-After` header. Counters reset at each UTC minute boundary. Discovery and initialization use no quota.
+- **Limits** apply to tool calls across all clients. Use the dashboard or `npx @upstash/mcp-box config --rate-limit 60` to set a server limit. Add `--tool <name>` for a per-tool limit. Both limits apply. A rejected request returns HTTP 429 and a `Retry-After` header. Counters reset at each UTC minute boundary. Discovery and initialization use no quota.
 
 ## Activity
 
@@ -80,7 +89,7 @@ Search names and descriptions, filter by enabled status, or select a column head
 
 Use the time selector to review the last 6, 12 or 24 hourly buckets, including the current hour. This updates the metric cards, per-tool totals and the **Activity** chart together. Open **Activity** to compare successful, blocked and failed calls and inspect the latest 100 calls since startup within that window. An hour without completed calls has no average latency. The database stores tool metadata and timings without request arguments or response bodies. The page refreshes automatically during startup and returns to manual refresh once the server is ready.
 
-For [server-managed OAuth](deployment.md#server-managed-oauth), use the wizard's separate MCP sign-in or run [`mcp-box tools <name> --login`](deployment.md#load-tools-before-connecting-an-ai-client). You can also list tools through any authorized MCP client. **Refresh** reloads saved lists and activity. It does not use the client's identity or start a login.
+For [server-managed OAuth](deployment.md#server-managed-oauth), use the wizard's separate MCP sign-in or run [`npx @upstash/mcp-box tools <name> --login`](deployment.md#load-tools-before-connecting-an-ai-client). You can also list tools through any authorized MCP client. **Refresh** reloads saved lists and activity. It does not use the client's identity or start a login.
 
 For other deployments, **Refresh** on **Tools** or **Activity** opens a new basic MCP session inside the Box and lists tools without invoking any. It never forwards the dashboard login or reuses a client’s credentials. For servers that require login or expose client-specific tools, list tools from the relevant authenticated client and reload the web page to view that result. Opening a page or choosing **Refresh** on **Docs** only reads the saved data.
 
@@ -94,7 +103,7 @@ The dashboard runs inside the MCP Box. It adds a small Python HTTP gateway in fr
 
 With [gateway OAuth](deployment.md#gateway-oauth), the gateway publishes protected resource metadata and checks Clerk or WorkOS tokens before applying policy or counting calls. It binds sessions to a fingerprint of the signed-in user, client and organization. Clients share server and tool limits. **Refresh** lists tools over the private listener. On a native HTTP deployment with `--server-auth` the server validates tokens itself. The gateway proxies its metadata, [same-origin OAuth endpoints and selected login pages](deployment.md#hosting-the-login-on-the-box).
 
-The gateway reserves capacity before forwarding a tool call. With server-managed authentication, an upstream HTTP 401 or 403 refunds both server and tool counters for the original minute in Redis. Simultaneous unauthenticated requests can still fill the limit while checks are in flight. A disconnect before the response, a Redis outage during the refund or an error returned inside HTTP 200 can leave a call counted until the minute resets.
+When a server or tool limit applies, the gateway reserves capacity before forwarding the call. With server-managed authentication, an upstream HTTP 401 or 403 refunds both server and tool counters for the original minute in Redis. Simultaneous unauthenticated requests can still fill the limit while checks are in flight. A disconnect before the response, a Redis outage during the refund or an error returned inside HTTP 200 can leave a call counted until the minute resets.
 
 The tool controls govern calls through this endpoint. They cannot isolate untrusted code running inside the Box or prevent an allowed tool from performing other operations.
 
@@ -104,6 +113,6 @@ The [init command](operations.md) starts the dashboard on wake even if the serve
 - **Gateway memory** holds client fingerprints, per-client lists and recent events. These reset on restart. The gateway excludes MCP request arguments, response bodies, client credentials and raw login tokens from Redis. The underlying MCP server controls its own files and logs.
 - **Box configuration** contains the Redis endpoint. The CLI supplies the write token to [Box header injection](https://upstash.com/docs/box/overall/attach-headers). The gateway has no Redis token file. **Any code running inside that Box can send authenticated requests to the database.** Redis key prefixes organize data but grant no access restrictions. Sharing a database would let one server modify another deployment’s memberships, tool policy and rate limits. Each deployment keeps its dedicated database through sleep, redeploy and restore.
 
-The saved catalog includes tool names, the first 500 characters of each description and the input fields shown in docs (top-level name, type and required status). It excludes raw schemas, default values, examples, arguments, responses and credentials. The gateway saves disabled tools too, so re-enabling them restores their docs. A failed or incomplete scan leaves the previous catalog intact. If a Redis write fails, the dashboard warns you to scan again. Other client profiles stay in memory.
+The saved catalog includes tool names, the first 500 characters of each description and the input fields shown in docs (top-level name, description, type and required status). It excludes raw schemas, default values, examples, arguments, responses and credentials. The gateway saves disabled tools too, so re-enabling them restores their docs. A failed or incomplete scan leaves the previous catalog intact. If a Redis write fails, the dashboard warns you to scan again. Other client profiles stay in memory.
 
-Deployment reserves Redis before creating the Box. It checks dashboard sign-in and initializes policy and ownership even when the wizard defers MCP startup. For a running server, it checks endpoint protection first. Until the policy exists, the gateway blocks tool discovery and calls. During an outage the sign-in page can open, but sign-in and authenticated dashboard requests need Redis. Discovery and tool calls return HTTP 503 until policy is restored. After restoration, calls that need Redis for rate limiting fail closed during outages. Policy changes require Redis. Metrics are best effort. Removing the Box leaves Redis and its keys in your account.
+Deployment reserves Redis before creating the Box. It checks dashboard sign-in and initializes policy and ownership even when the wizard defers MCP startup. For a running server, it checks endpoint protection first. Until the policy exists, the gateway blocks tool discovery and calls. During an outage the sign-in page can open, but sign-in and authenticated dashboard requests need Redis. On startup or after an uncertain policy write, discovery and tool calls return HTTP 503 until Redis supplies a valid policy. With a loaded policy, unlimited calls use local tool permissions. Calls subject to a limit still require a Redis counter. Policy changes require Redis. Activity is recorded in memory immediately. Background writes of hourly totals can be dropped during outages or heavy load. Removing the Box leaves Redis and its keys in your account.

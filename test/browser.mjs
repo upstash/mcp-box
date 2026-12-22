@@ -47,7 +47,7 @@ async function fixture(t) {
     const file =
       {
         "/": "index.html",
-        "/docs": "index.html",
+        "/docs": state.publicDocs ? "docs.html" : "index.html",
         "/team": "index.html",
         "/activity": "index.html",
         "/settings": "index.html",
@@ -119,10 +119,13 @@ test("initial failure, retry, filters, sorting, permissions and navigation", asy
     await shot(view);
   }
   await page.click('[data-view="features"]');
+  assert.ok(await page.isChecked("#publicDocs"));
+  await page.click("#publicDocs");
   await page.click("#activity");
   await page.click("#features .dark");
   await page.waitForSelector("#activity-tab", { state: "hidden" });
   assert.ok(!(await page.isVisible("#hours")));
+  assert.equal(state.data.features.publicDocs, false);
   await page.click("#activity");
   await page.click("#features .dark");
   await page.waitForSelector("#activity-tab");
@@ -177,6 +180,21 @@ test("initial failure, retry, filters, sorting, permissions and navigation", asy
   await page.goto(origin + "/login");
   await shot("signin");
 });
+test("feature edits preserve docs made private in another session", async (t) => {
+  const { state, page } = await fixture(t);
+  await page.goto(origin);
+  await page.click("#settings-tab");
+  await page.click('[data-view="features"]');
+  assert.ok(await page.isChecked("#publicDocs"));
+  state.data.features.publicDocs = false;
+  await page.click("#activity");
+  await page.click("#features .dark");
+  await page.waitForSelector("#activity-tab", { state: "hidden" });
+  assert.equal(state.data.features.activity, false);
+  assert.equal(state.data.features.publicDocs, false);
+  assert.equal(await page.isChecked("#publicDocs"), false);
+});
+
 test("responsive layouts, long names, empty data, failed setup and member access", async (t) => {
   const { state, page, shot } = await fixture(t);
   await page.goto(origin);
@@ -258,6 +276,7 @@ test("large catalogs, feature flags, filters and untrusted descriptions", async 
   ];
   state.data.inactiveTools = [{ name: "removed", enabled: false, rpm: 0 }];
   state.data.features = {
+    publicDocs: true,
     activity: false,
     rateLimits: false,
     toolControls: false,
@@ -284,6 +303,7 @@ test("large catalogs, feature flags, filters and untrusted descriptions", async 
   await page.click('[data-list="inactiveTools"]');
   assert.equal(await page.textContent("td b"), "removed");
   state.data.features = {
+    publicDocs: true,
     activity: true,
     rateLimits: true,
     toolControls: true,
@@ -340,7 +360,15 @@ test("team page, invitation lifecycle, history, and home", async (t) => {
   assert.equal(await page.inputValue("#invite-url"), "");
   assert.match(await page.innerText("#members"), /Accepted/);
   page.once("dialog", (d) => d.accept());
-  await page.click("#members button");
+  await page.getByRole("button", { name: "New link for Chris Parker" }).click();
+  await page.waitForSelector("#invite-url");
+  assert.equal(state.members.length, 4);
+  assert.equal(state.members.at(-1).active, false);
+  await page.fill("#member-filter", "parker");
+  page.once("dialog", (d) => d.accept());
+  await page
+    .getByRole("button", { name: "Revoke link for Chris Parker" })
+    .click();
   await page.waitForSelector("#members li", { state: "detached" });
   assert.equal(state.members.length, 3);
   await page.fill("#member-filter", "");
@@ -404,6 +432,27 @@ test("Docs, tool links and history stay in one dashboard and retain local edits"
   assert.equal(await value.inputValue(), "unsaved");
   assert.equal(state.requests.filter((p) => p === "/api/overview").length, 1);
   assert.deepEqual(documents, []);
+});
+
+test("environment import preserves quoted newlines and ignores empty fields", async (t) => {
+  const { page } = await fixture(t);
+  await page.goto(origin + "/settings");
+  await page.waitForSelector(".variable");
+  await page.setInputFiles("#env-file", {
+    name: ".env",
+    mimeType: "text/plain",
+    buffer: Buffer.from("MULTI=\"first\\nsecond\"\nBLANK=\nSINGLE='keep\\nme'"),
+  });
+  await page.waitForSelector("#value-MULTI");
+  assert.equal(await page.locator("#value-BLANK").count(), 0);
+  const posted = page.waitForRequest(
+    (r) => r.method() === "POST" && r.url().endsWith("/api/settings"),
+  );
+  await page.click("#environment .dark");
+  assert.deepEqual((await posted).postDataJSON().changes, {
+    MULTI: "first\nsecond",
+    SINGLE: "keep\\nme",
+  });
 });
 
 test("Docs stays navigable during slow loads, errors, retries and direct visits", async (t) => {
@@ -518,7 +567,60 @@ test("system appearance, mobile alignment and navigation across private routes",
   assert.equal(await page.isVisible("#settings-tab"), false);
 });
 
-test("agent instructions, protected docs, tool links, and data-only exports", async (t) => {
+test("signed-out visitors get client docs and never fetch admin data", async (t) => {
+  const { state, page, shot } = await fixture(t);
+  state.publicDocs = true;
+  await page.goto(origin + "/login");
+  assert.equal(
+    await page.innerText("#command"),
+    "npx @upstash/mcp-box dashboard",
+  );
+  await page.click('a[href="/docs"]');
+  await page.waitForSelector("#tools article");
+  assert.deepEqual(state.requests, ["/api/docs"]);
+  assert.equal(
+    await page
+      .locator("#team-open, #logout, #settings-tab, #cli-commands, #signin")
+      .count(),
+    0,
+  );
+  assert.match(await page.innerText("#access-info"), /bearer token/);
+  await fits(page);
+  await shot("public-docs");
+  for (const id of ["copy-agent", "copy-json", "copy-markdown"]) {
+    await page.click("#" + id);
+    const text = await clipboard(page);
+    assert.ok(text.includes(state.data.url));
+    assert.doesNotMatch(
+      text,
+      /mcp-box --json|delete_entities|deployment machine|PRIVATE_TOKEN/,
+    );
+  }
+  await page.fill("#doc-filter", "observations");
+  assert.equal(await page.locator("#tools article:visible").count(), 1);
+  await page.setViewportSize({ width: 375, height: 800 });
+  await fits(page);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await shot("public-docs-mobile");
+  state.fail = true;
+  await page.click("#reload");
+  await page.waitForSelector("#problem");
+  state.fail = false;
+  Object.assign(state.data, {
+    auth: "oauth",
+    oauth: { provider: "clerk", issuer: "https://private.example.invalid" },
+  });
+  await page.click("#reload");
+  await page
+    .getByText(/with Clerk/)
+    .first()
+    .waitFor();
+  await page.click("#copy-agent");
+  assert.match(await clipboard(page), /OAuth sign-in/);
+  assert.ok(state.requests.every((url) => url === "/api/docs"));
+});
+
+test("agent instructions, dashboard docs, tool links, and data-only exports", async (t) => {
   const { state, page } = await fixture(t);
   const tool = state.data.tools[0];
   tool.description =
@@ -530,9 +632,10 @@ test("agent instructions, protected docs, tool links, and data-only exports", as
   await page.waitForSelector("#table tbody tr");
   await page.click("#copy-agent");
   const prompt = await clipboard(page);
-  assert.match(prompt, /mcp-box --json inspect memory-server/);
-  assert.match(prompt, /mcp-box --json test memory-server/);
-  assert.match(prompt, /mcp-box --json tools memory-server/);
+  assert.match(prompt, /npx @upstash\/mcp-box --json inspect memory-server/);
+  assert.match(prompt, /npx @upstash\/mcp-box token memory-server/);
+  assert.match(prompt, /npx @upstash\/mcp-box --json test memory-server/);
+  assert.match(prompt, /npx @upstash\/mcp-box --json tools memory-server/);
   assert.doesNotMatch(
     prompt,
     /UNTRUSTED|PRIVATE_TOKEN|SENSITIVE_DEFAULT|--login|touch example/,
@@ -543,6 +646,7 @@ test("agent instructions, protected docs, tool links, and data-only exports", as
     .click();
   await page.waitForSelector("#tools details[open]");
   assert.equal(await page.innerText("#agent-preview"), prompt);
+  assert.match(await page.innerText("#access-info"), /token memory-server/);
   assert.match(
     await page.innerText("#tools details[open]"),
     /query.*\nstring.*\nRequired/,
@@ -558,7 +662,7 @@ test("agent instructions, protected docs, tool links, and data-only exports", as
   await page.locator("#tools details[open] button").first().click();
   assert.equal(
     await clipboard(page),
-    "mcp-box --json tools memory-server --describe add_observations",
+    "npx @upstash/mcp-box --json tools memory-server --describe add_observations",
   );
   await page.fill("#doc-filter", "observations");
   assert.equal(await page.locator("#tools article:visible").count(), 1);

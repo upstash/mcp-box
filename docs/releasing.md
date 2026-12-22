@@ -1,18 +1,17 @@
 # Releasing @upstash/mcp-box
 
-Pushing a Git tag matching `v*` starts **Publish to npm**. The workflow accepts stable versions such as `v0.2.0` and sets the package version from the tag. Pushing a branch or merging a pull request does not publish.
+Pushing a Git tag matching `v*` starts **Publish to npm**. The workflow accepts stable `vX.Y.Z` tags and sets the package version from the tag. Pushing a branch or merging a pull request does not publish.
 
 ## Prepare the release
 
-1. Check `npm view @upstash/mcp-box versions --json` and choose an unused version. Move the unreleased notes in [the changelog](../CHANGELOG.md) under that version and its release date.
+1. Check `npm view @upstash/mcp-box versions --json` and choose an unused version. Set the candidate version with `npm version X.Y.Z --no-git-tag-version` and review the corresponding [changelog](../CHANGELOG.md) entry. Keep both package manifests in sync.
 2. Review the README, agent skill, CLI help and screenshots. Update [dashboard examples](../CONTRIBUTING.md#browser-checks) if the UI changed. Check that the release includes new source files, dashboard assets, Redis scripts and tests.
 3. Merge the reviewed changes to `main` and check CI on the exact commit. For deployment or gateway changes, review the [live tests](../CONTRIBUTING.md#optional-live-tests) and their resource requirements.
-4. Rehearse the release in a disposable, clean checkout of that commit. Substitute the proposed version below. The version command changes the two package manifests in this checkout only.
+4. Rehearse the release in a disposable, clean checkout of that commit. The rehearsal reads the candidate version from the package manifest. Confirm the intended tag matches it.
 
 ```sh
-version=0.2.0
+version=$(node -p "require('./package.json').version")
 npm ci --ignore-scripts
-npm version "$version" --no-git-tag-version --allow-same-version
 npm run check
 npx playwright install chromium --only-shell
 npm run test:browser

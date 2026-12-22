@@ -1219,7 +1219,7 @@ dialog input {
 .member-row {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 2fr) 1fr 1fr 130px;
+  grid-template-columns: minmax(0, 2fr) 1fr 1fr 185px;
   gap: 12px;
   font-size: 13px;
   padding: 15px 24px;
@@ -1265,6 +1265,15 @@ dialog input {
 }
 .member-role {
   color: var(--muted);
+}
+.member-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: end;
+}
+.member-actions button {
+  padding-inline: 8px;
 }
 .revoke {
   height: 30px;
@@ -1398,7 +1407,13 @@ summary {
 .argument code {
   color: var(--ink);
 }
-.argument span:last-child {
+.argument small {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.argument span:nth-child(3) {
   text-align: right;
 }
 #copy-fallback {
@@ -2201,4 +2216,14 @@ body:is([data-route="/docs"], [data-route="/settings"]) .sk-row {
   to {
     opacity: 0.55;
   }
+}
+
+[data-public-docs] .mast-inner .meta {
+  margin: 0 0 0 auto;
+}
+[data-public-docs] .intro {
+  border-bottom: none;
+}
+[data-public-docs] #loading-docs {
+  color: var(--muted);
 }

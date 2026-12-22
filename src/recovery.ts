@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { load, writeRecord } from "./access.js";
+import { load, savedDashboards, writeRecord } from "./access.js";
 import { requireDeleted } from "./control.js";
 import {
   command,
@@ -47,6 +47,7 @@ const settings = z.object({
     rateLimits: z.boolean(),
     toolControls: z.boolean(),
     activity: z.boolean(),
+    publicDocs: z.boolean(),
   }),
   required: environmentNames,
 });
@@ -89,8 +90,16 @@ const receiptSchema = z.object({
   hash: z.string(),
   excludedFiles: z.array(z.string()),
   principal: z.string(),
+  project: z
+    .object({
+      root: z.string(),
+      boxId: z.string(),
+      removed: z.boolean().optional(),
+    })
+    .optional(),
 });
 type Receipt = z.infer<typeof receiptSchema>;
+type LinkedReceipt = Receipt & { project: NonNullable<Receipt["project"]> };
 const directory = () => join(credentialDirectory(), "recovery");
 const filename = (id: string) =>
   join(directory(), deploymentId.parse(id) + ".json");
@@ -122,28 +131,141 @@ function identity(auth: DashboardLogin["upstashAuth"], principal: string) {
   return digest(JSON.stringify([key, process.env.UPSTASH_BOX_BASE_URL ?? ""]));
 }
 
-async function findReceipt(name: string, selected?: string) {
-  validName(name);
-  if (selected && !deploymentId.safeParse(selected).success)
-    throw Error("Invalid deployment ID.");
+async function receiptFiles() {
   const files = await readdir(directory()).catch(
     (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
       throw error;
     },
   );
-  const matches: Receipt[] = [];
-  for (const file of files) {
-    if (
-      !/^dep_[a-f0-9]{32}\.json$/.test(file) ||
-      (selected && file !== selected + ".json")
+  return files.filter((file) => /^dep_[a-f0-9]{32}\.json$/.test(file));
+}
+
+async function readReceipt(file: string) {
+  const raw = await optionalFile(join(directory(), file));
+  if (!raw) return;
+  const entry = receiptSchema.parse(JSON.parse(raw));
+  if (file === entry.deploymentId + ".json") return entry;
+}
+
+// The folder is private CLI state. Never include it in the Redis recipe or source.
+export async function rememberProject(
+  root: string,
+  id: string,
+  login: DashboardLogin,
+) {
+  const key = deploymentId.parse(login.deploymentId);
+  const entry = await readReceipt(key + ".json");
+  if (
+    !entry ||
+    entry.name !== login.name ||
+    entry.upstashAuth !== login.upstashAuth
+  )
+    throw Error("Missing local project record.");
+  const project = { root: await realpath(root), boxId: id };
+  if (entry.project?.root === project.root && entry.project.boxId === id)
+    return;
+  await writeRecord(directory(), filename(key), { ...entry, project });
+}
+
+export async function markRemoved(deploymentId: string, id: string) {
+  const entry = await readReceipt(deploymentId + ".json");
+  if (entry?.project?.boxId !== id) return;
+  entry.project.removed = true;
+  await writeRecord(directory(), filename(deploymentId), entry);
+}
+
+async function folderRecords(root: string) {
+  const physical = await realpath(root);
+  const records: LinkedReceipt[] = [];
+  for (const file of await receiptFiles()) {
+    // A damaged record must never be used to select an update target.
+    const entry = await readReceipt(file).catch(() => undefined);
+    if (entry?.project?.root === physical)
+      records.push({ ...entry, project: entry.project });
+  }
+  // Keep recovery receipts, but prefer a live link after starting fresh.
+  return records.filter(
+    (r) =>
+      !r.project.removed ||
+      !records.some(
+        (other) =>
+          other.principal === r.principal &&
+          other.upstashAuth === r.upstashAuth &&
+          !other.project.removed,
+      ),
+  );
+}
+
+export async function projectReceipts(root: string, principal: string) {
+  return (await folderRecords(root))
+    .filter(
+      (entry) => entry.upstashAuth === "oauth" && entry.principal === principal,
     )
-      continue;
-    const raw = await optionalFile(join(directory(), file));
-    if (!raw) continue;
-    const entry = receiptSchema.parse(JSON.parse(raw));
-    if (entry.name === name && file === entry.deploymentId + ".json")
-      matches.push(entry);
+    .map(({ project, name, deploymentId }) => ({
+      project,
+      name,
+      deploymentId,
+    }));
+}
+
+// A script cannot confirm a guessed match. Only use exact links and keep
+// previews offline. Verify the original credentials again on a live update.
+export async function linkedProjects(root: string) {
+  const links = [];
+  for (const entry of await folderRecords(root)) {
+    const { name, deploymentId, upstashAuth, project } = entry;
+    links.push({
+      name: validName(name),
+      id: project.boxId,
+      removed: project.removed,
+      deploymentId,
+      upstashAuth,
+      async verifyOwner() {
+        const principal = await deploymentOwner(upstashAuth);
+        if (identity(upstashAuth, principal) !== entry.principal)
+          throw Error(
+            "Use the account and credentials that created this deployment.",
+          );
+      },
+    });
+  }
+  return links;
+}
+
+// Narrow the local picker by folder before any account or network request.
+// Issuing an owner link still verifies the selected Box, principal and Redis.
+export async function dashboardChoices(root: string, linkedOnly = false) {
+  const all = await savedDashboards();
+  const physical = await realpath(root);
+  const linked = [];
+  for (const { id, login } of all) {
+    const record = await readReceipt(login.deploymentId + ".json").catch(
+      () => undefined,
+    );
+    if (
+      record?.project?.boxId === id &&
+      record.project.root === physical &&
+      !record.project.removed &&
+      record.name === login.name &&
+      record.upstashAuth === login.upstashAuth
+    )
+      linked.push({ id, login });
+  }
+  return (linkedOnly || linked.length ? linked : all).sort((a, b) =>
+    a.login.name.localeCompare(b.login.name),
+  );
+}
+
+async function findReceipt(name: string, selected?: string) {
+  validName(name);
+  if (selected && !deploymentId.safeParse(selected).success)
+    throw Error("Invalid deployment ID.");
+  const matches: Receipt[] = [];
+  for (const file of await receiptFiles()) {
+    if (selected && file !== selected + ".json") continue;
+    const entry = await readReceipt(file);
+    if (entry?.name === name) matches.push(entry);
   }
   if (!matches.length)
     throw Error(
@@ -228,7 +350,7 @@ export async function prepareRestore(
     );
   await requireDeleted(id, receipt.upstashAuth);
   const old = await load(id);
-  if (old && old.dashboard?.deploymentId !== receipt.deploymentId)
+  if (old && old.dashboard.deploymentId !== receipt.deploymentId)
     throw Error("The previous Box ID belongs to another local deployment.");
   if (spec.source === "config" && (!opts.config || !opts.server))
     throw Error("Supply the original --config <file> and --server <entry>.");
@@ -345,6 +467,7 @@ export async function commitDeployment(
   );
   const record: Receipt = {
     name: login.name,
+    project: restore?.receipt.project,
     deploymentId: key,
     upstashAuth: login.upstashAuth,
     redisId: login.redisId,

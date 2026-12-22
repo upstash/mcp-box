@@ -17,6 +17,18 @@ const box = {
   async getStatus() {
     return { status: state.current.status };
   },
+  async getInitCommand() {
+    return state.init;
+  },
+  async pause() {
+    state.current.status = "paused";
+    state.pauses = (state.pauses ?? 0) + 1;
+    save();
+  },
+  async resume() {
+    state.current.status = "running";
+    save();
+  },
   async listPublicURLs() {
     return { publicURLs: state.previews };
   },
@@ -30,6 +42,16 @@ const box = {
     save();
   },
   files: {
+    async remove(dir, options) {
+      assert.match(
+        dir,
+        /^\/workspace\/home\/\.mcp-box\/releases\/[a-f0-9]{32}$/,
+      );
+      assert.equal(options.recursive, true);
+      assert.ok(!state.init.includes(dir));
+      state.removedRelease = dir;
+      save();
+    },
     async upload([{ path }]) {
       state.archive = execFileSync("tar", ["-tzf", path], { encoding: "utf8" });
       save();
@@ -47,6 +69,20 @@ const box = {
   },
   exec: {
     async command(cmd) {
+      if (cmd.includes('plan.get("required"')) {
+        const required = [
+          ...(state.plan.required ?? []),
+          ...(state.plan.pending ?? []),
+        ];
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(
+            required.filter((k) => !state.keys.includes(k)),
+          ),
+        };
+      }
+      if (cmd.endsWith("/discovery-failed"))
+        state.discoveryFailed = cmd.startsWith("touch ");
       if (cmd.endsWith("gateway.py --check-mcp")) {
         return {
           exitCode: 0,
@@ -64,7 +100,11 @@ const box = {
         state.restoreChecks = (state.restoreChecks || 0) + 1;
         assert.ok(redis.policy);
       }
-      if (cmd.endsWith("/build.sh") && state.failBuild)
+      if (
+        (cmd.endsWith("/build.sh") ||
+          cmd.includes("with subprocess.Popen(cmd")) &&
+        state.failBuild
+      )
         return { exitCode: 1, stderr: "fixture build failed" };
       save();
       return { exitCode: 0, stdout: "" };
@@ -194,6 +234,12 @@ globalThis.fetch = async (target, init) => {
   }
   const preview = state.previews.find((p) => p.url === url.origin);
   assert.ok(preview);
+  if (preview.port === 39781 && url.pathname === "/docs")
+    return new Response(
+      state.plan.dashboard.features.publicDocs === false
+        ? '<main id="signin"></main>'
+        : "<body data-public-docs></body>",
+    );
   if (preview.port === 39781)
     return url.pathname === "/api/overview"
       ? new Response("", { status: 401 })
@@ -219,6 +265,14 @@ globalThis.fetch = async (target, init) => {
       new Headers(init.headers).get("authorization"),
       "Bearer preview-secret-" + box.id,
     );
+  if (!init.body) {
+    if (state.badPendingOnce) {
+      state.badPendingOnce = false;
+      save();
+      return new Response("", { status: 200 });
+    }
+    return new Response("", { status: 503 });
+  }
   const req = JSON.parse(init.body);
   if (req.id === undefined) return new Response(null, { status: 202 });
   return Response.json({

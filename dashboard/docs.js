@@ -1,5 +1,6 @@
 // Only use deployment metadata for instructions. Tool text is supplied by the
 // server and must never become a shell command or a directive for an agent.
+const standalone = document.body.hasAttribute("data-public-docs");
 const $ = (id) => document.getElementById(id);
 const needsLogin = (d) =>
   d.serverAuth || d.oauth || ["server", "oauth"].includes(d.auth);
@@ -8,20 +9,21 @@ function access(d) {
     return (
       "Sign in through your MCP client with " +
       (d.oauth.provider === "clerk" ? "Clerk" : "WorkOS AuthKit") +
-      " at " +
-      d.oauth.issuer +
-      "." +
-      (d.oauth.organization
-        ? " Select organization " + d.oauth.organization + "."
-        : "")
+      "."
     );
   if (needsLogin(d))
     return "Complete the server’s OAuth sign-in in your MCP client.";
   if (d.auth === "public") return "Anyone with the URL can connect.";
-  return "Use the private bearer token supplied by the deployment owner. Dashboard access is separate.";
+  if (d.isOwner)
+    return (
+      "On the deployment machine, run npx @upstash/mcp-box token " +
+      d.name +
+      " to show the private bearer token. Share it only through a secure channel."
+    );
+  return "Ask the server owner for a bearer token and save it in your client’s secret store.";
 }
 function commands(d) {
-  const base = "mcp-box --json ";
+  const base = "npx @upstash/mcp-box --json ";
   const rows = [
     ["Inspect deployment", base + "inspect " + d.name],
     ["Check connection", base + "test " + d.name],
@@ -53,7 +55,9 @@ export function agentPrompt(d) {
   else
     parts.push(
       d.isOwner
-        ? "Use the saved private Box bearer token for this deployment through secure client configuration. If unavailable, ask me to configure it locally."
+        ? "Capture the saved private Box bearer token from npx @upstash/mcp-box token " +
+            d.name +
+            " directly into the client’s secret store without displaying it. If secure capture is unavailable, ask me to configure it locally."
         : "Ask me to configure the bearer token locally in the client’s secret store.",
     );
   parts.push(
@@ -65,9 +69,9 @@ export function agentPrompt(d) {
       d.name +
       " is not ready. " +
       (d.isOwner
-        ? "On the deployment machine, run mcp-box --json inspect " +
+        ? "On the deployment machine, run npx @upstash/mcp-box --json inspect " +
           d.name +
-          " and mcp-box --json test " +
+          " and npx @upstash/mcp-box --json test " +
           d.name +
           " without changing anything. "
         : "Ask the owner to check Settings. ") +
@@ -85,10 +89,12 @@ function element(tag, text, cls) {
 function warning(d) {
   if (d.status && d.status !== "running")
     return "Server setup or recovery is in progress. This list may be out of date.";
+  if (standalone && (!d.tools.length || d.catalogWarning))
+    return d.tools.length
+      ? "Some tool details are unavailable. Check your client for the current list."
+      : "No tools are listed yet. Ask the server owner to refresh the catalog.";
   if (d.catalogWarning)
     return {
-      "names-only":
-        "Only tool names are saved. Run discovery to load input details.",
       unavailable: "Saved tools are unavailable. Run discovery again.",
       unsaved: "This scan could not be saved. Retry after Redis recovers.",
     }[d.catalogWarning];
@@ -114,7 +120,7 @@ function exported(d, tools) {
     scannedAt: d.lastDiscovery
       ? new Date(d.lastDiscovery * 1000).toISOString()
       : null,
-    checks: commands(d).map(([, command]) => command),
+    ...(!standalone && { checks: commands(d).map(([, command]) => command) }),
     limitPerMinute: d.limit || null,
     discovery: warning(d),
     tools,
@@ -126,12 +132,16 @@ function markdown(d, tools) {
     "# " + d.name,
     "Streamable HTTP · " + d.url,
     access(d),
-    "## Noninteractive CLI checks",
-    "```sh\n" +
-      commands(d)
-        .map(([, command]) => command)
-        .join("\n") +
-      "\n```",
+    ...(standalone
+      ? []
+      : [
+          "## Noninteractive CLI checks",
+          "```sh\n" +
+            commands(d)
+              .map(([, command]) => command)
+              .join("\n") +
+            "\n```",
+        ]),
     warning(d),
     d.limit ? "Shared limit of " + d.limit + " calls per minute." : "",
     "## Enabled tools (" + tools.length + ")",
@@ -151,27 +161,37 @@ function codeLine(command, copy) {
   return row;
 }
 export function renderDocs(d, copy) {
-  if ($("documentation").hidden && matchMedia("(max-width:760px)").matches)
+  if (
+    !standalone &&
+    $("documentation").hidden &&
+    matchMedia("(max-width:760px)").matches
+  )
     document.querySelector(".connect details").open = false;
   $("documentation").hidden = false;
   $("agent-preview").textContent = agentPrompt(d);
   $("endpoint").textContent = d.url;
-  $("access-info").textContent = "Use Streamable HTTP. " + access(d);
+  $("access-info").textContent =
+    (standalone ? "" : "Use Streamable HTTP. ") + access(d);
   $("copy").onclick = () => copy(d.url, "MCP URL copied");
-  $("cli-note").textContent =
-    "Run on the deployment machine with the signed-in CLI. These checks can wake the Box." +
-    (needsLogin(d)
-      ? " OAuth discovery needs a browser. Run the last command yourself to refresh the catalog."
-      : " The commands return JSON without opening a browser.");
-  $("cli-commands").replaceChildren();
-  const rows = commands(d);
-  if (needsLogin(d))
-    rows.push(["Interactive sign-in", "mcp-box tools " + d.name + " --login"]);
-  for (const [label, command] of rows) {
-    $("cli-commands").append(
-      element("p", label, "command-label"),
-      codeLine(command, copy),
-    );
+  if (!standalone) {
+    $("cli-note").textContent =
+      "Run on the deployment machine with the signed-in CLI. These checks can wake the Box." +
+      (needsLogin(d)
+        ? " OAuth discovery needs a browser. Run the last command yourself to refresh the catalog."
+        : " The commands return JSON without opening a browser.");
+    $("cli-commands").replaceChildren();
+    const rows = commands(d);
+    if (needsLogin(d))
+      rows.push([
+        "Interactive sign-in",
+        "npx @upstash/mcp-box tools " + d.name + " --login",
+      ]);
+    for (const [label, command] of rows) {
+      $("cli-commands").append(
+        element("p", label, "command-label"),
+        codeLine(command, copy),
+      );
+    }
   }
   // Only export public catalog fields. Never copy the API response wholesale.
   const tools = d.tools
@@ -179,7 +199,8 @@ export function renderDocs(d, copy) {
     .map((t) => ({
       name: t.name,
       description: t.description || "",
-      inputs: (t.inputs || []).map(({ name, type, required }) => ({
+      inputs: (t.inputs || []).map(({ name, type, required, description }) => ({
+        ...(description ? { description } : {}),
         name,
         type,
         required,
@@ -228,15 +249,20 @@ export function renderDocs(d, copy) {
         element("span", input.type),
         element("span", input.required ? "Required" : "Optional"),
       );
+      if (input.description) row.append(element("small", input.description));
       details.append(row);
     }
     if (
+      !standalone &&
       !needsLogin(d) &&
       /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tool.name)
     ) {
       details.append(
         codeLine(
-          "mcp-box --json tools " + d.name + " --describe " + tool.name,
+          "npx @upstash/mcp-box --json tools " +
+            d.name +
+            " --describe " +
+            tool.name,
           copy,
         ),
       );
@@ -249,7 +275,11 @@ export function renderDocs(d, copy) {
     $("tools").append(card);
     entries.push([
       card,
-      [tool.name, tool.description, ...tool.inputs.map((i) => i.name)]
+      [
+        tool.name,
+        tool.description,
+        ...tool.inputs.flatMap((i) => [i.name, i.description || ""]),
+      ]
         .join(" ")
         .toLowerCase(),
     ]);
@@ -269,4 +299,52 @@ export function renderDocs(d, copy) {
     focus.focus({ preventScroll: true });
     focus.scrollIntoView({ block: "center" });
   }
+}
+
+if (standalone) {
+  let timer;
+  async function copy(text, message) {
+    try {
+      await navigator.clipboard.writeText(text);
+      $("notice").textContent = message;
+      $("notice").hidden = false;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        $("notice").hidden = true;
+      }, 2500);
+    } catch {
+      $("copy-text").value = text;
+      $("copy-fallback").showModal();
+      $("copy-text").select();
+    }
+  }
+  $("close-copy").onclick = () => $("copy-fallback").close();
+  async function load() {
+    $("reload").disabled = true;
+    $("problem").hidden = true;
+    $("loading-docs").hidden = !$("documentation").hidden;
+    try {
+      const response = await fetch("/api/docs", {
+        cache: "no-store",
+        credentials: "omit",
+      });
+      if (!response.ok) throw Error();
+      const docs = await response.json();
+      document.title = docs.name + " · MCP documentation";
+      $("name").textContent = docs.name;
+      renderDocs(docs, copy);
+      $("copy-agent").disabled = false;
+      $("copy-agent").onclick = () =>
+        copy(agentPrompt(docs), "Agent prompt copied");
+    } catch {
+      $("problem").textContent =
+        "Could not load documentation. Try refreshing this page.";
+      $("problem").hidden = false;
+    } finally {
+      $("loading-docs").hidden = true;
+      $("reload").disabled = false;
+    }
+  }
+  $("reload").onclick = load;
+  load();
 }

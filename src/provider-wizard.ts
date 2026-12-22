@@ -230,7 +230,7 @@ export async function provisionProvider(kind: NewProvider, opts: Options) {
   ui.log.success(
     "Saved " +
       data.issuer +
-      " locally. Claim it any time with mcp-box workos claim " +
+      " locally. Claim it any time with npx @upstash/mcp-box workos claim " +
       data.clientId,
   );
   return data.clientId;

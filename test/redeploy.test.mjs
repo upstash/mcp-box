@@ -1,10 +1,15 @@
+import { dashboardLogin } from "./fixtures/dashboard.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { Box } from "@upstash/box";
 import { save } from "../dist/access.js";
-import { initializeOwner } from "../dist/dashboard-login.js";
+import { ownerId } from "../dist/dashboard-login.js";
 import { redisConfig } from "../dist/dashboard.js";
 import { initCommand } from "../dist/launcher.js";
 import { redeploy } from "../dist/redeploy.js";
@@ -30,10 +35,8 @@ test("redeploy refuses missing credentials, other Boxes, changed URLs and unsupp
     const id = "box_abc",
       name = "sample";
     const dashboard = {
+      ...dashboardLogin,
       name,
-      auth: "cli",
-      upstashAuth: "box-api-key",
-      url: "https://admin.example.invalid",
       redisUrl: redis.url,
       createdAt: 2,
     };
@@ -58,7 +61,7 @@ test("redeploy refuses missing credentials, other Boxes, changed URLs and unsupp
     let owner,
       lease,
       command = "custom-start";
-    const controller = new AbortController();
+    let controller = new AbortController();
     const removals = [];
     const box = {
       listPublicURLs: async () => ({ publicURLs: previews }),
@@ -77,10 +80,6 @@ test("redeploy refuses missing credentials, other Boxes, changed URLs and unsupp
     t.mock.method(globalThis, "fetch", async (url, init) => {
       assert.equal(url, redis.url);
       const args = JSON.parse(init.body);
-      if (args[0] === "HSETNX") {
-        owner = args[3];
-        return Response.json({ result: 1 });
-      }
       if (args[0] === "GET") return Response.json({ result: lease });
       if (args[0] === "HGET") return Response.json({ result: owner });
       if (args[0] === "SET") {
@@ -114,7 +113,7 @@ test("redeploy refuses missing credentials, other Boxes, changed URLs and unsupp
     previews[1].created_at++;
     await assert.rejects(update(), /authentication changed/);
     previews[1].created_at--;
-    await initializeOwner(id, dashboard, "automation", redis);
+    owner = ownerId(id, dashboard, "automation");
     await assert.rejects(update(), /custom startup command/);
     assert.equal(upload.mock.calls.length, 0);
     assert.equal(lease, undefined);
@@ -164,5 +163,51 @@ test("redeploy refuses missing credentials, other Boxes, changed URLs and unsupp
       removals[0],
       /^\/workspace\/home\/\.mcp-box\/releases\/[a-f0-9]{32}$/,
     );
+    assert.equal(lease, undefined);
+
+    // Run the actual generated staging and cancellation scripts in a local
+    // workspace. Never call Box or execute the user's project in this test.
+    controller = new AbortController();
+    const workspace = join(dir, "box");
+    const state = join(workspace, ".mcp-box");
+    await mkdir(state, { recursive: true });
+    const marker = join(workspace, "building");
+    const local = (command) => command.replaceAll("/workspace/home", workspace);
+    const start = "set -e\ncd '/workspace/home/app/.'\n";
+    await writeFile(join(state, "start.sh"), local(start));
+    await writeFile(
+      join(state, "build.sh"),
+      local(start) + "touch " + marker + "\nsleep 12\n",
+    );
+    upload.mock.mockImplementation(async ([{ path, destination }]) =>
+      copyFile(path, local(destination)),
+    );
+    let cancelled = false;
+    box.exec.command = async (cmd) => {
+      const running = promisify(execFile)("sh", ["-c", local(cmd)], {
+        timeout: 5000,
+      }).then(
+        () => ({ exitCode: 0 }),
+        (e) => ({ exitCode: e.code, stderr: e.stderr }),
+      );
+      if (cmd.includes("with subprocess.Popen")) {
+        for (let i = 0; i < 100 && !existsSync(marker); i++) await delay(20);
+        assert.ok(existsSync(marker));
+        controller.abort(Error("stopped during build"));
+        const result = await running;
+        cancelled = result.exitCode === 130;
+        return result;
+      }
+      return running;
+    };
+    const messages = [];
+    await assert.rejects(
+      redeploy(name, root, (s) => messages.push(s), controller.signal),
+      /stopped during build/,
+    );
+    assert.ok(cancelled);
+    assert.match(messages.join(" "), /Canceling the build/);
+    assert.equal(command, initCommand);
+    assert.equal(paused, 2);
     assert.equal(lease, undefined);
   }));

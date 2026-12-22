@@ -1,6 +1,16 @@
 // Synthetic local data shared by the browser suite and the development preview.
 export const now = Date.UTC(2026, 8, 17, 16, 35) / 1000;
 export const origin = "https://admin.example.invalid";
+export const dashboardLogin = {
+  auth: "cli",
+  name: "demo",
+  url: origin,
+  createdAt: 123,
+  deploymentId: "dep_" + "1".repeat(32),
+  sessionId: "2".repeat(32),
+  upstashAuth: "box-api-key",
+  redisUrl: "https://fixture.upstash.io",
+};
 export function sample() {
   const tools = [
     ["add_observations", "Add observations to existing entities.", 60],
@@ -74,7 +84,12 @@ export function sample() {
     auth: "bearer",
     status: "running",
     isOwner: true,
-    features: { activity: true, rateLimits: true, toolControls: true },
+    features: {
+      activity: true,
+      rateLimits: true,
+      toolControls: true,
+      publicDocs: true,
+    },
     policyReady: true,
     limit: 120,
     tools,
@@ -120,7 +135,9 @@ export function dashboardFixture() {
       }
       if (path === "features") Object.assign(state.data.features, body);
       if (path === "team/invite") {
-        state.members.push({ label: body.label, active: false });
+        if (body.renew)
+          state.members.find((m) => m.label === body.label).active = false;
+        else state.members.push({ label: body.label, active: false });
         return { url: origin + "/login#invite=test-only" };
       }
       if (path === "team/remove") {
@@ -129,30 +146,16 @@ export function dashboardFixture() {
       }
     }
     if (path === "docs") {
-      const {
-        name,
-        runtime,
-        transport,
-        url,
-        auth,
-        oauth,
-        status,
-        lastDiscovery,
-        limit,
-        isOwner,
-      } = state.data;
+      const { name, url, auth, oauth, status, lastDiscovery, limit } =
+        state.data;
       return {
         name,
-        runtime,
-        transport,
         url,
         auth,
-        oauth,
+        oauth: oauth && { provider: oauth.provider },
         status,
         lastDiscovery,
         limit,
-        isOwner,
-        activityEnabled: state.data.features.activity,
         tools: state.data.tools
           .filter((t) => t.enabled)
           .map((t) => ({ ...t, limit: t.rpm })),

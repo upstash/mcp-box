@@ -6,13 +6,14 @@ import { matchesDashboard, redisConfig, redisDatabase } from "./dashboard.js";
 import { protect } from "./diagnostics.js";
 import {
   accessToken,
+  LoginRequired,
   upstashRequest,
   oauthAccount,
   type UpstashAuth,
 } from "./login.js";
 
 type Redis = ReturnType<typeof redisConfig>;
-export type DashboardLogin = NonNullable<Credentials["dashboard"]>;
+export type DashboardLogin = Credentials["dashboard"];
 const digest = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 const reservation = "mcp-box:reservation";
@@ -116,9 +117,12 @@ export async function rollbackDatabase(
 // requires both authenticated Box access and the original Redis write access.
 export async function deploymentOwner(auth: UpstashAuth) {
   if (auth === "box-api-key") return "automation";
-  const account = await oauthAccount();
+  return oauthOwner(await oauthAccount());
+}
+
+export function oauthOwner(account: Awaited<ReturnType<typeof oauthAccount>>) {
   if (account.readOnly || typeof account.email !== "string" || !account.email)
-    throw Error(
+    throw new LoginRequired(
       "Dashboard sign-in requires the deployment owner's Upstash account with write access.",
     );
   return digest(JSON.stringify([account.email.toLowerCase(), account.team]));
@@ -131,26 +135,11 @@ export function ownerId(id: string, login: DashboardLogin, principal: string) {
       login.url,
       login.createdAt,
       login.upstashAuth,
-      ...(login.deploymentId ? [login.deploymentId, login.sessionId] : []),
+      login.deploymentId,
+      login.sessionId,
       principal,
     ]),
   );
-}
-
-export async function initializeOwner(
-  id: string,
-  login: DashboardLogin,
-  principal: string,
-  redis: Redis,
-) {
-  const result = await command(redis, [
-    "HSETNX",
-    `mcp-box:{${login.deploymentId ?? id}}:owner`,
-    "owner",
-    ownerId(id, login, principal),
-  ]);
-  if (result !== 1)
-    throw Error("Could not register the dashboard owner in Redis.");
 }
 
 const ISSUE = `
@@ -158,10 +147,10 @@ if redis.call('HGET',KEYS[1],'owner') ~= ARGV[1] then return 0 end
 if not redis.call('SET',KEYS[2],ARGV[1] .. '|owner','EX',60,'NX') then return 0 end
 return 1`;
 
-export async function dashboardLink(
+async function issueOwnerAccess(
   id: string,
   login: DashboardLogin,
-  view: "dashboard" | "docs",
+  kind: "link" | "session",
 ) {
   const principal = await deploymentOwner(login.upstashAuth);
   const box = await getBox(id, login.upstashAuth);
@@ -173,23 +162,47 @@ export async function dashboardLink(
   const redis = await originalDatabase(login);
   const token = randomBytes(32).toString("base64url");
   protect(token);
-  const prefix = `mcp-box:{${login.deploymentId ?? id}}:`;
+  const prefix = `mcp-box:{${login.deploymentId}}:`;
+  const key =
+    prefix + "auth:" + login.sessionId + ":" + kind + ":" + digest(token);
+  const owner = ownerId(id, login, principal);
   const issued = await command(redis, [
     "EVAL",
     ISSUE,
     2,
     prefix + "owner",
-    prefix +
-      (login.sessionId ? "auth:" + login.sessionId + ":" : "") +
-      "link:" +
-      digest(token),
-    ownerId(id, login, principal),
+    key,
+    owner,
   ]);
   if (issued !== 1)
     throw Error(
       "Dashboard access denied. Check the deployment owner and Upstash team.",
     );
-  return login.url + "/login#" + view + "=" + token;
+  return { token, redis, key, owner };
+}
+
+export async function dashboardLink(id: string, login: DashboardLogin) {
+  const { token } = await issueOwnerAccess(id, login, "link");
+  return login.url + "/login#dashboard=" + token;
+}
+
+// CLI requests use the dashboard's owner checks without creating a 24-hour
+// browser session. The 60-second expiry also bounds interruptions and outages.
+export async function withDashboardSession<T>(
+  id: string,
+  login: DashboardLogin,
+  run: (cookie: string) => Promise<T>,
+) {
+  const { token, redis, key, owner } = await issueOwnerAccess(
+    id,
+    login,
+    "session",
+  );
+  try {
+    return await run("__Host-mcpbox=" + token);
+  } finally {
+    await releaseDatabase(redis, owner + "|owner", key).catch(() => {});
+  }
 }
 
 export async function originalDatabase(
@@ -215,7 +228,7 @@ export async function lockDeployment(
   const principal =
     supplied?.principal ?? (await deploymentOwner(login.upstashAuth));
   const redis = supplied?.redis ?? (await originalDatabase(login));
-  const prefix = `mcp-box:{${login.deploymentId ?? id}}:`;
+  const prefix = `mcp-box:{${login.deploymentId}}:`;
   const key = prefix + "redeploy";
   if (
     (await command(redis, ["HGET", prefix + "owner", "owner"])) !==
