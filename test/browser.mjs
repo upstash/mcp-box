@@ -87,6 +87,70 @@ async function fits(page) {
   ]);
   assert.ok(width[0] <= width[1], "Page overflow " + width);
 }
+test("Upstash teams use Settings for dashboard access and skip local invitations", async (t) => {
+  const { state, page, shot } = await fixture(t);
+  for (const [teamRole, label] of [
+    ["dev", "Developer"],
+    ["admin", "Admin"],
+    ["owner", "Owner"],
+  ]) {
+    const admin = teamRole !== "dev";
+    Object.assign(state.data, {
+      isOwner: admin,
+      teamRole,
+      teamName: "Acme Engineering",
+    });
+    await page.goto(origin + "/docs");
+    assert.equal(await page.isVisible("#team-open"), false);
+    await page.click("#settings-tab");
+    await page.waitForSelector("#settings #upstash-team");
+    assert.equal(await page.innerText("#team-name"), state.data.teamName);
+    assert.equal(await page.innerText("#team-role"), label);
+    assert.equal(
+      await page.innerText("#team-action"),
+      admin ? "Manage team" : "View team",
+    );
+    assert.equal(
+      await page.getAttribute("#upstash-team a", "href"),
+      "https://console.upstash.com/account/members",
+    );
+    for (const view of ["features", "access", "logs"]) {
+      assert.equal(
+        await page.isVisible('[data-view="' + view + '"]'),
+        admin || view === "logs",
+      );
+    }
+    await fits(page);
+    await shot("team-" + teamRole);
+    await page.focus("#environment .dark");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.locator("#upstash-team a:focus").count(), 1);
+    await page.reload();
+    await page.waitForSelector("#upstash-team");
+    assert.equal(await page.isVisible("#team-open"), false);
+    assert.equal(await page.isVisible('[data-view="access"]'), admin);
+    await page.goto(origin + "/team");
+    await page.waitForURL(origin + "/settings");
+    await page.waitForSelector("#upstash-team");
+    assert.equal(await page.isVisible("#invite"), false);
+    assert.equal(state.requests.includes("/api/team"), false);
+  }
+  await page.setViewportSize({ width: 375, height: 812 });
+  await shot("team-mobile");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await shot("team-access-dark-mobile");
+  state.data.teamName = "<b>team</b>" + "x".repeat(120);
+  await page.reload();
+  await page.waitForSelector("#upstash-team");
+  assert.equal(await page.innerText("#team-name"), state.data.teamName);
+  await fits(page);
+  state.data.teamName = "";
+  await page.reload();
+  await page.waitForSelector("#upstash-team");
+  assert.equal(await page.isVisible("#team-name-field"), false);
+  assert.equal(await page.innerText("#team-role"), "Owner");
+});
+
 test("initial failure, retry, filters, sorting, permissions and navigation", async (t) => {
   const { state, page, shot } = await fixture(t);
   state.fail = true;
@@ -112,6 +176,8 @@ test("initial failure, retry, filters, sorting, permissions and navigation", asy
   await shot("activity");
   await page.click("#settings-tab");
   await page.waitForSelector(".variable");
+  assert.ok(await page.isVisible("#team-open"));
+  assert.equal(await page.isVisible("#upstash-team"), false);
   await shot("environment");
   for (const view of ["features", "access", "logs"]) {
     await page.click('[data-view="' + view + '"]');

@@ -206,6 +206,10 @@ export async function redisDatabase(id: string) {
     !db.endpoint
   )
     throw Error("Check the deployment's Redis database and disable eviction.");
+  if (typeof db.rest_token !== "string" || !db.rest_token)
+    throw Error(
+      "Upstash did not return Redis write credentials. Check your account permissions and Protect Credentials in the Upstash Console.",
+    );
   return redisConfig("https://" + db.endpoint, db.rest_token);
 }
 
@@ -232,6 +236,7 @@ export async function provisionDashboard(box: Box, port: number) {
 export async function installDashboard(
   write: (name: string, body: string) => Promise<unknown>,
   config: {
+    redisId?: string;
     deploymentId: string;
     sessionId: string;
     url: string;
@@ -267,6 +272,7 @@ export async function installDashboard(
   await write(
     "dashboard.json",
     JSON.stringify({
+      redisId: config.redisId,
       deploymentId: config.deploymentId,
       sessionId: config.sessionId,
       url,

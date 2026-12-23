@@ -168,10 +168,15 @@ export function dashboardFixture() {
 
   // Mirror the gateway's authenticated page shell before any API requests.
   function shell(html, path) {
-    const { isOwner, features } = state.data;
+    const { isOwner, teamRole, features } = state.data;
+    const role = teamRole
+      ? ` data-team-role="${teamRole}"`
+      : isOwner
+        ? ""
+        : " data-member";
     return html.replace(
       'data-route="/"',
-      `data-route="${path}"${isOwner ? "" : " data-member"}${features.activity ? "" : " data-no-activity"}`,
+      `data-route="${path}"${role}${features.activity ? "" : " data-no-activity"}`,
     );
   }
   return { api, state, shell };

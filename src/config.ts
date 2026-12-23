@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parseEnv } from "node:util";
 import type { Command } from "commander";
 import { z } from "zod";
-import { dashboardByName } from "./access.js";
+import { namedDashboard } from "./dashboard-discovery.js";
 import { lookup } from "./boxes.js";
 import { withDashboardSession } from "./dashboard-login.js";
 import { ActionRequired } from "./diagnostics.js";
@@ -60,7 +60,7 @@ export function configCommand(cli: Command) {
     .option("--issuer <url>", "OAuth issuer for Clerk or WorkOS")
     .option("--oauth-org <id>", "restrict OAuth to this organization")
     .optionsGroup("Dashboard team")
-    .option("--team", "list members and pending invitations")
+    .option("--team", "show team access or local invitations")
     .option("--invite <label>", "save a private invite link locally")
     .option(
       "--renew-invite <label>",
@@ -69,7 +69,7 @@ export function configCommand(cli: Command) {
     .option("--remove-member <label>", "revoke dashboard access")
     .addHelpText(
       "after",
-      "\nOmit the name in a linked project. Use one operation at a time.\nRun config --json to check the result. Reads can wake the Box.",
+      "\nA name selects the signed-in account’s deployment. Omit it to use the linked project.\nUse one operation at a time. Verify with config [name] --json on the same target.\nReads can wake the Box.",
     );
   // Commander normally keeps only the last repeated option. Reject partial edits.
   const seen = new Set<string>();
@@ -84,19 +84,14 @@ export function configCommand(cli: Command) {
 }
 
 async function select(name?: string) {
-  if (name !== undefined) {
-    const saved = await dashboardByName(name);
-    if (!saved)
-      throw Error("No saved deployment with that name on this computer.");
-    return saved;
-  }
+  if (name !== undefined) return namedDashboard(name);
   // Never fall back to an unrelated deployment for a write.
   const matches = await dashboardChoices(process.cwd(), true);
   if (matches.length !== 1)
     throw new ActionRequired(
       matches.length
         ? "Multiple deployments are linked here. Specify a name."
-        : "No deployment linked here. Run config <name> on the deployment machine.",
+        : "No deployment linked here. Specify the deployment name.",
       {
         status: "needs-selection",
         action: "npx @upstash/mcp-box config <name> --json",
@@ -122,7 +117,8 @@ const features = z.object({
 });
 const overview = z.object({
   name: z.string(),
-  isOwner: z.literal(true),
+  isOwner: z.boolean(),
+  teamRole: z.enum(["owner", "admin", "dev"]).nullish(),
   policyReady: z.boolean(),
   status: z.string(),
   auth: z.string(),
@@ -191,8 +187,8 @@ function dashboardAPI(origin: string, cookie: string) {
       await response.body?.cancel();
       const hints: Record<number, string> = {
         400: "Check the requested setting.",
-        401: "Dashboard session expired. Check your owner login.",
-        403: "Check owner access and enabled dashboard features.",
+        401: "Dashboard session expired. Check your Upstash login.",
+        403: "Check your dashboard role and enabled features.",
         404: "Check the tool or member name and dashboard version.",
         409:
           path === "features"
@@ -398,6 +394,7 @@ function summarize(data: z.infer<typeof overview>) {
   const { tools, otherTools, inactiveTools } = data;
   return {
     status: data.status,
+    teamRole: data.teamRole ?? undefined,
     auth: data.auth,
     oauth: data.oauth,
     features: data.features,
@@ -456,6 +453,8 @@ export async function configure(name: string | undefined, opts: Options) {
     const api = dashboardAPI(login.url, cookie);
     const check = (raw: unknown) => {
       const view = read(overview, raw);
+      if (!view.isOwner && view.teamRole !== "dev")
+        throw Error("This session cannot manage the deployment.");
       if (view.name !== login.name)
         throw Error("Unexpected dashboard deployment.");
       if (!view.policyReady)
@@ -467,8 +466,24 @@ export async function configure(name: string | undefined, opts: Options) {
     const raw = await api("overview");
     let data = check(raw);
     if (opts.usage) return activityReport(raw, data.features.activity);
-    if (opts.team || opts.invite || opts.renewInvite || opts.removeMember)
+    if (opts.team || opts.invite || opts.renewInvite || opts.removeMember) {
+      if (data.teamRole) {
+        const url = "https://console.upstash.com/account/members";
+        if (!opts.team)
+          throw Error(
+            "Manage this team in the Upstash Console at " + url + ".",
+          );
+        return {
+          data: { managedBy: "upstash", teamRole: data.teamRole, url },
+          text:
+            "Upstash team · " +
+            data.teamRole +
+            "\nManage members in the Upstash Console at " +
+            url,
+        };
+      }
       return team(api, login.url, opts);
+    }
     if (op.runtime) return runtime(api, op.runtime);
     if (opts.refresh) {
       if (data.auth === "server")
@@ -484,7 +499,11 @@ export async function configure(name: string | undefined, opts: Options) {
       const change = op.policy;
       const find = () => data.tools.find((t) => t.name === change.tool);
       if (change.tool !== null && !find())
-        throw Error("Unknown tool. Check the exact name with config --json.");
+        throw Error(
+          "Unknown tool. Check the tool names with config" +
+            (name ? " " + name : "") +
+            " --json.",
+        );
       const key = "limit" in change ? "rateLimits" : "toolControls";
       if (!data.features[key])
         throw Error("Enable this control first with --feature " + key + "=on.");
@@ -507,7 +526,11 @@ export async function configure(name: string | undefined, opts: Options) {
         throw Error("Could not verify the feature change.");
     }
     return {
-      data: { ...data, canSwitchOAuth: !!state.oauthUrl, environment: env },
+      data: {
+        ...data,
+        canSwitchOAuth: data.teamRole !== "dev" && !!state.oauthUrl,
+        environment: env,
+      },
       text: describe(login.name, data, env),
     };
   });

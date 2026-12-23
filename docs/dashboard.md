@@ -4,7 +4,7 @@ Every deployment includes a private dashboard. The docs are public by default. T
 
 Select **MCP Box** to return to Tools. Docs opens in the same dashboard and keeps your other tabs in place. The dashboard and sign-in screen follow your device’s light or dark appearance automatically. [Preview dark mode](assets/dashboard-dark.png).
 
-After deployment, the owner can [manage settings from the CLI](operations.md#manage-an-existing-server). Run `npx @upstash/mcp-box config --json` to inspect them or `npx @upstash/mcp-box config --help` for options.
+You can [manage settings from the CLI](operations.md#manage-an-existing-server) with the same permissions as the dashboard. In the linked project, run `npx @upstash/mcp-box config --json` to inspect them or `npx @upstash/mcp-box config --help` for options.
 
 For scripts, `npx @upstash/mcp-box deploy` enables these features by default. Use the flags below to apply restrictions before the first request.
 
@@ -15,7 +15,7 @@ For scripts, `npx @upstash/mcp-box deploy` enables these features by default. Us
 | Public docs   | Share enabled tool names, descriptions and inputs without dashboard sign-in.                                | `--no-public-docs`   |
 | Activity      | Collect aggregate usage and recent calls.                                                                   | `--no-activity`      |
 
-The gateway rejects edits for hidden controls. The owner can re-enable them at any time. For the example below, run `npx @upstash/mcp-box login` and set `MCP_BOX_REDIS_DB` to the ID of an empty, dedicated Redis database with eviction disabled.
+The gateway rejects edits for hidden controls. The personal owner or a team Owner or Admin can re-enable them in Settings. For the example below, run `npx @upstash/mcp-box login` and set `MCP_BOX_REDIS_DB` to the ID of an empty, dedicated Redis database with eviction disabled.
 
 ```sh
 npx @upstash/mcp-box deploy --name memory --redis-db "$MCP_BOX_REDIS_DB" --rate-limit 60 -- npx -y @modelcontextprotocol/server-memory@2.2.3
@@ -37,7 +37,27 @@ For a private wizard deployment, MCP Box reserves a separate gateway URL for OAu
 
 ## Sign-in and team access
 
-Run `npx @upstash/mcp-box dashboard` from your project folder. If you have several deployments, choose one. The CLI opens a [single-use owner link](deployment.md#dashboard-sign-in) that expires in 60 seconds. The dashboard shows sign-in instructions to visitors without a session. A secure, HTTP-only cookie lasts up to 24 hours. **Sign out** revokes that browser session.
+With the default setup, run `npx @upstash/mcp-box dashboard` on any computer and sign in to the Upstash account or team that owns the deployment. Use `npx @upstash/mcp-box dashboard weather` to select `weather` in that account even if your project folder links to another Box. [Dashboard sign-in](deployment.md#dashboard-sign-in) explains how discovery works and which deployments require the original computer.
+
+### Upstash teams
+
+Open **Settings → Dashboard access** to see [your team and role](assets/team-admin.png). Owners and admins can select **Manage team** to update membership in the [Upstash Console](https://console.upstash.com/account/members). Developers see **View team**. The separate Team tab and dashboard invitations are unavailable for Upstash teams.
+
+Each teammate signs in with their own account and needs write access to both Box and Redis. The CLI looks up the selected team's name at sign-in. If the name is unavailable, the dashboard still shows the verified role.
+
+| Upstash role                       | Dashboard access                                                          |
+| ---------------------------------- | ------------------------------------------------------------------------- |
+| Owner or Admin                     | All dashboard settings, including feature switches and MCP authentication |
+| Dev                                | Tools, rate limits, activity, runtime variables, logs and restarts        |
+| Read-only, Finance or unrecognized | No dashboard access                                                       |
+
+These permissions apply to the dashboard and the `config` command. Treat anyone with direct Box control or Redis write access as an administrator. They can change the running code or access records outside the dashboard.
+
+The CLI checks the current role with Upstash when issuing a link. Team sessions last 15 minutes. Removing or changing a role blocks new access under the old role once Upstash reflects the change. Previously issued links remain usable for up to 60 seconds, and existing sessions last until sign-out or expiry.
+
+### Personal accounts and local invitations
+
+The personal account holder can sign in on another computer. Personal sessions last up to 24 hours. Deployments using a Box API key also use local invitations. Manual Redis REST credentials require the original CLI profile. With OAuth, the selected account still determines whether you use team access or invitations. **Sign out** ends the current browser session. CLI logout is separate.
 
 The [Team page](assets/team.png) at `/team` is available to the deployment owner. Search by label or filter by **Joined** and **Invited**. An accepted invitation records that the member joined, even after their session ends. An unclaimed invitation can already have expired.
 
@@ -57,7 +77,7 @@ A code update keeps the installed gateway. Deployments created with earlier gate
 
 ### Connect an agent
 
-Choose **Copy agent prompt** in the header. The owner prompt includes the MCP URL, sign-in method and noninteractive checks using `npx`. A member prompt uses the client’s own access. During setup the prompt helps diagnose the offline server. Visitors see a client setup prompt without owner commands.
+Choose **Copy agent prompt** in the header. Personal owners and team Owners and Admins get a prompt with the MCP URL, sign-in method and noninteractive checks using `npx` on the original deployment machine. Developers and invited members get instructions for using their own client credentials. During setup the prompt helps diagnose the offline server. Visitors see a client setup prompt without owner commands.
 
 For a private deployment named `memory`, run these checks on the original deployment machine. Check the URL in the first response before continuing. Commands may wake the Box.
 
@@ -109,7 +129,7 @@ The tool controls govern calls through this endpoint. They cannot isolate untrus
 
 The [init command](operations.md) starts the dashboard on wake even if the server cannot start. The MCP listener rejects requests when required variables are missing or startup has failed. Updating server code preserves the gateway. Create a new deployment to install a different gateway version.
 
-- **Redis** stores an owner identifier derived from the deployment and account, invitation labels, membership IDs, time-limited login, invitation and session records keyed by token hashes, the latest complete catalog and its discovery time, policy, per-minute counters and, when enabled, hourly aggregates. Rate counters expire after two minutes. Hourly keys expire 24 hours after the last write. The policy and last catalog remain until removed. Keys use the prefix `mcp-box:{<deployment-id>}:`. Redis also stores [recovery settings](operations.md#restore-a-deleted-box), including the current Box binding, authentication mode, optional provider settings and the names of runtime variables. Login links, invitations and sessions are scoped to one Box generation.
+- **Redis** belongs to the deployment account. It stores hashed deployment owner and team identifiers, invitation labels, membership IDs, time-limited login, invitation and session records keyed by token hashes, the latest complete catalog and its discovery time, policy, per-minute counters and, when enabled, hourly aggregates. Rate counters expire after two minutes. Hourly keys expire 24 hours after the last write. The policy and last catalog remain until removed. Keys use the prefix `mcp-box:{<deployment-id>}:`. Redis also stores [recovery settings](operations.md#restore-a-deleted-box), including the current Box binding, authentication mode, optional provider settings and the names of runtime variables. Login links, invitations and sessions are scoped to one Box generation. Upstash team membership is checked at sign-in. The selected team’s display name expires with the sign-in link or session. MCP Box keeps no Upstash team roster or Upstash OAuth tokens in Redis.
 - **Gateway memory** holds client fingerprints, per-client lists and recent events. These reset on restart. The gateway excludes MCP request arguments, response bodies, client credentials and raw login tokens from Redis. The underlying MCP server controls its own files and logs.
 - **Box configuration** contains the Redis endpoint. The CLI supplies the write token to [Box header injection](https://upstash.com/docs/box/overall/attach-headers). The gateway has no Redis token file. **Any code running inside that Box can send authenticated requests to the database.** Redis key prefixes organize data but grant no access restrictions. Sharing a database would let one server modify another deployment’s memberships, tool policy and rate limits. Each deployment keeps its dedicated database through sleep, redeploy and restore.
 

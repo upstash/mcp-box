@@ -41,6 +41,10 @@ async function readSession() {
     );
   }
 }
+export async function hasOAuthSession() {
+  return (await readSession()) !== undefined;
+}
+
 async function saveSession(data: Session) {
   const path = authPath(),
     temp = path + "." + randomUUID();
@@ -137,11 +141,12 @@ export async function upstashRequest(
   token: string,
   body?: object,
   method: "POST" | "GET" | "DELETE" = body ? "POST" : "GET",
+  signal = AbortSignal.timeout(20000),
 ) {
   const response = await fetch("https://api.upstash.com/v2/" + path, {
     method,
     redirect: "error",
-    signal: AbortSignal.timeout(20000),
+    signal,
     headers: {
       Authorization: "Bearer " + token,
       ...(body ? { "Content-Type": "application/json" } : {}),
@@ -162,14 +167,47 @@ export async function upstash(path: string, token: string, body?: object) {
     throw Error(`Upstash request failed (HTTP ${response.status}).`);
   return response.json() as Promise<Record<string, unknown>>;
 }
+// Display only. The selected team and role always come from token-info.
+// Keep other memberships local and bound the wait for this optional label.
+export async function teamDisplayName(id: string) {
+  try {
+    const response = await upstashRequest(
+      "teams",
+      await accessToken(),
+      undefined,
+      "GET",
+      AbortSignal.timeout(3000),
+    );
+    if (!response.ok) return "";
+    const teams: unknown = await response.json();
+    if (!Array.isArray(teams)) return "";
+    const name = teams.find(
+      (item) => item?.team_id === id && !item.pending_member,
+    )?.team_name;
+    return typeof name === "string" && name.length <= 160 ? name.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 async function account(token: string) {
   const info = await upstash("account/oauth/token-info", token);
-  if (!info.email || info.blocked)
+  const team = info.team_id;
+  const role = info.team_role;
+  if (
+    typeof info.email !== "string" ||
+    !info.email ||
+    info.blocked ||
+    (team !== undefined &&
+      (typeof team !== "string" || !team || team === "personal")) ||
+    (role !== undefined && (typeof role !== "string" || !team))
+  )
     throw Error("Upstash did not authorize this account.");
   return {
     auth: "oauth",
     email: info.email,
-    team: info.team_id ?? "personal",
+    team: team ?? "personal",
+    role,
     readOnly: !!info.read_only,
   };
 }
@@ -179,7 +217,13 @@ export const upstashAuth = (interactive = false): UpstashAuth =>
   !interactive && process.env.UPSTASH_BOX_API_KEY ? "box-api-key" : "oauth";
 
 export async function oauthAccount() {
-  return account(await accessToken());
+  const token = await accessToken();
+  try {
+    return await account(token);
+  } catch (error) {
+    if (!(error instanceof LoginRequired)) throw error;
+    return account(await accessToken(token));
+  }
 }
 export async function whoami() {
   if (upstashAuth() === "box-api-key") return { auth: "box-api-key" };

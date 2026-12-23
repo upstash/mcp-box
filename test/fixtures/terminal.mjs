@@ -17,7 +17,10 @@ ui.text = ui.confirm = async () => {
 globalThis.fetch = async (url) => {
   if (url === "https://clerk.upstash.com/oauth/register")
     throw Error("Fixture reached Upstash OAuth registration");
-  if (String(url).includes("/v2/box?label=")) {
+  if (
+    String(url).endsWith("/v2/account/oauth/token-info") ||
+    String(url).includes("/v2/box?label=")
+  ) {
     // Simulate a locally unexpired but revoked OAuth session.
     return new Response(null, { status: 401 });
   }

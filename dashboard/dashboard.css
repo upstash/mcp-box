@@ -309,6 +309,11 @@ footer,
 .workspace {
   padding-bottom: 44px;
 }
+[data-team-role="dev"]
+  #sections
+  :is([data-view="features"], [data-view="access"]),
+[data-team-role] #team-open,
+[data-team-role] #team,
 [data-member] :is(#settings-tab, #team-open, #sections),
 body:not([data-route="/settings"]) #sections,
 [data-no-activity] #activity-tab {
@@ -974,6 +979,45 @@ dialog input {
 }
 .settings-body a {
   color: var(--brand);
+}
+#upstash-team {
+  margin-top: 20px;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 1fr) auto;
+  gap: 24px;
+  align-items: center;
+}
+#upstash-team p {
+  margin-bottom: 0;
+}
+#upstash-team dl {
+  display: flex;
+  gap: 16px 40px;
+  margin: 0;
+}
+#upstash-team dl > :last-child {
+  flex: none;
+}
+#upstash-team dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+#upstash-team dd {
+  margin: 5px 0 0;
+  font-weight: 550;
+}
+#upstash-team a {
+  justify-self: start;
+  text-decoration: none;
+}
+#upstash-team a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 760px) {
+  #upstash-team {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
 }
 .settings-body .bar {
   display: flex;

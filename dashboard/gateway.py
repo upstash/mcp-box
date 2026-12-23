@@ -455,7 +455,10 @@ def admin_app(store, plan, config, supervisor=None):
             if not store.ready:
                 await store.restore()
             flags = f'data-route="{request.path}"'
-            if not request[dashboard_auth.OWNER]:
+            team_role = request.get(dashboard_auth.TEAM_ROLE)
+            if team_role:
+                flags += f' data-team-role="{team_role}"'
+            elif not request[dashboard_auth.OWNER]:
                 flags += " data-member"
             if not store.features["activity"]:
                 flags += " data-no-activity"
@@ -475,6 +478,8 @@ def admin_app(store, plan, config, supervisor=None):
                 runtime=plan["runtime"],
                 url=config["url"],
                 isOwner=request[dashboard_auth.OWNER],
+                teamRole=request.get(dashboard_auth.TEAM_ROLE),
+                teamName=request.get(dashboard_auth.TEAM_NAME),
                 redis=True,
                 policyReady=ready,
                 status=supervisor.status() if supervisor else "running",
@@ -488,7 +493,10 @@ def admin_app(store, plan, config, supervisor=None):
     async def docs(request):
         if not await store.restore():
             raise web.HTTPServiceUnavailable()
-        if not store.features["publicDocs"] and await auth.role(request) not in (1, 2):
+        if (
+            not store.features["publicDocs"]
+            and await auth.role(request) not in dashboard_auth.ROLES
+        ):
             raise web.HTTPUnauthorized()
         # Select just the latest enabled catalog, never
         # the dashboard overview, client history, runtime settings or credentials.
@@ -592,7 +600,10 @@ def admin_app(store, plan, config, supervisor=None):
             ):
                 raise web.HTTPConflict()
             request = request.clone(client_max_size=300 * 1024)
-            await supervisor.apply(await dashboard_auth.payload(request))
+            body = await dashboard_auth.payload(request)
+            if "oauth" in body and not request[dashboard_auth.OWNER]:
+                raise web.HTTPForbidden()
+            await supervisor.apply(body)
         return web.json_response(supervisor.describe())
 
     if supervisor:
