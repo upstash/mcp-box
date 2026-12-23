@@ -540,7 +540,7 @@ test("OAuth restore checks the Upstash owner and team, reuses the selected Redis
   withTemp(async (dir) => {
     const { prepareRestore, commitDeployment, newDeploymentId } =
       await import("../dist/recovery.js");
-    const { deploymentOwner } = await import("../dist/dashboard-login.js");
+    const { deploymentIdentity } = await import("../dist/dashboard-login.js");
     const { plan } = await import("../dist/plan.js");
     const { redisConfig } = await import("../dist/dashboard.js");
     const old = process.env;
@@ -575,6 +575,7 @@ test("OAuth restore checks the Upstash owner and team, reuses the selected Redis
     const account = {
       email: "test@example.invalid",
       team_id: "team",
+      team_role: "admin",
       read_only: false,
     };
     const key = "mcp-box:{" + login.deploymentId + "}:";
@@ -587,8 +588,10 @@ test("OAuth restore checks the Upstash owner and team, reuses the selected Redis
         const args = JSON.parse(init.body);
         if (args[0] === "EVAL") {
           assert.equal(args[3], key + "deployment");
-          metadata = args.slice(-5, -2);
-          owner = args.at(-1);
+          metadata = args.slice(-6, -3);
+          owner = args.at(-2);
+          assert.match(args.at(-1), /^[0-9a-f]{64}$/);
+          assert.notEqual(args.at(-1), owner);
           return Response.json({ result: 1 });
         }
         if (args[0] === "HMGET") return Response.json({ result: metadata });
@@ -618,13 +621,17 @@ test("OAuth restore checks the Upstash owner and team, reuses the selected Redis
       interactive: true,
       redisDb: "original",
     });
+    const identity = await deploymentIdentity("oauth");
     await commitDeployment(
       redis,
       p,
       "bearer",
       "box_old",
       login,
-      await deploymentOwner("oauth"),
+      identity.principal,
+      undefined,
+      undefined,
+      identity.team,
     );
     const restore = () =>
       prepareRestore("demo", undefined, ["node", "server.mjs"], {});

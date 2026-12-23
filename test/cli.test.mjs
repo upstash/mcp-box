@@ -795,6 +795,16 @@ test("terminal deploy <path> previews the wizard with settings and flags, while 
     }
   }));
 
+test("dashboard signs in from an empty profile and never opens a browser for agents", () =>
+  withTemp(async (cwd) => {
+    const script = terminalCLI(cwd, "dashboard", "--json");
+    assert.equal(JSON.parse(script.stderr).status, "needs-login");
+    assert.match(
+      terminalCLI(cwd, "dashboard").stderr,
+      /Fixture reached Upstash OAuth registration/,
+    );
+  }));
+
 test("dashboard starts OAuth for missing and revoked CLI sessions only when opening interactively", () =>
   withTemp(async (cwd) => {
     const home = join(cwd, ".mcp-box");

@@ -42,6 +42,7 @@ test(
       const identity = {
         email: "user@example.invalid",
         team_id: "team",
+        team_role: "admin",
         read_only: false,
       };
       t.mock.method(globalThis, "fetch", async (url, init) => {

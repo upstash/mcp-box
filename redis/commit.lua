@@ -1,6 +1,6 @@
 -- Atomically bind the verified Box to the deployment. All keys share its hash tag.
 -- KEYS: deployment, owner, policy, update lock, staged catalog
--- ARGV: lock, previous owner/plan/box/runtime, new plan/box/runtime/session/owner
+-- ARGV: lock, previous owner/plan/box/runtime, new plan/box/runtime/session/owner/team
 if redis.call('HEXISTS', KEYS[3], 'server') ~= 1 then return 0 end
 if ARGV[1] == '' then
   if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return 0 end
@@ -19,4 +19,9 @@ if catalog then
 end
 redis.call('HSET', KEYS[1], 'plan', ARGV[6], 'box', ARGV[7], 'runtime', ARGV[8], 'session', ARGV[9])
 redis.call('HSET', KEYS[2], 'owner', ARGV[10])
+if ARGV[11] ~= '' then
+  redis.call('HSET', KEYS[2], 'team', ARGV[11])
+else
+  redis.call('HDEL', KEYS[2], 'team')
+end
 return 1

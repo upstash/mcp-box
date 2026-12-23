@@ -2,7 +2,7 @@
 
 ## Sign-in and Redis
 
-The wizard uses Upstash OAuth for both Box and Redis. To check the saved browser login with `npx @upstash/mcp-box whoami`, unset `UPSTASH_BOX_API_KEY` first. Named commands use the authentication method saved for that deployment. Run `npx @upstash/mcp-box login --no-browser` to open the link manually on the same machine. Verify the account or team has write access and can read the dedicated database's credentials. See [Upstash login and Redis](deployment.md#upstash-login-and-redis) for CI instructions.
+The wizard uses Upstash OAuth for both Box and Redis. To check the saved browser login with `npx @upstash/mcp-box whoami`, unset `UPSTASH_BOX_API_KEY` first. Named `dashboard`, `docs` and `config` commands prefer your Upstash login even when a Box API key is set. Run `npx @upstash/mcp-box login --no-browser` to open the link manually on the same machine. Verify the account or team has write access and can read the dedicated database's credentials. See [Upstash login and Redis](deployment.md#upstash-login-and-redis) for CI instructions.
 
 For a code change, run `npx @upstash/mcp-box deploy` from the linked project folder. With a single link, the update starts immediately and reuses the dedicated database and URLs. The Box restarts briefly. Keep persistent files outside the project directory.
 
@@ -12,7 +12,7 @@ If failed deployment cleanup leaves a database behind, reuse its ID with `--redi
 
 ## The dashboard says setup is required
 
-Open **Settings → Environment** as the deployment owner. Supply missing server credentials, then choose **Save & restart**. For `@upstash/mcp-server`, enter your Upstash email and a dedicated [Developer API key](https://console.upstash.com/account/api). The Upstash sign-in used to create Box and Redis stays local. For other projects, check their documentation for settings absent from `server.json`.
+Open **Settings → Environment** as the personal owner or an Upstash team Owner, Admin or Dev. Supply missing server credentials, then choose **Save & restart**. For `@upstash/mcp-server`, enter your Upstash email and a dedicated [Developer API key](https://console.upstash.com/account/api). The Upstash sign-in used to create Box and Redis stays local. For other projects, check their documentation for settings absent from `server.json`.
 
 To check which settings are missing from a linked project, run `npx @upstash/mcp-box config --json`. To supply them from a private file, use `npx @upstash/mcp-box config --env-file /private/server.env`. This merges runtime variables and restarts the MCP process.
 
@@ -20,9 +20,15 @@ If the server exits, open **Settings → Logs & restart**. Use `npx @upstash/mcp
 
 ## The dashboard asks me to sign in
 
-Run `npx @upstash/mcp-box dashboard` in the project folder on the deployment machine. For OAuth deployments, sign back into the same Upstash account and team with write access. For a deployment using local REST credentials, restore those credentials. If the browser cannot open, use `--link` and open the private link within 60 seconds. Request a new link after a failed attempt or session expiry. See [dashboard sign-in](deployment.md#dashboard-sign-in).
+Run `npx @upstash/mcp-box dashboard` from a terminal. On a new computer, sign in to the Upstash account or team that owns the Box and its Redis database. If your server is missing, run `npx @upstash/mcp-box login` to select the right account, then try `npx @upstash/mcp-box dashboard <name>`. Team sessions expire after 15 minutes. If Upstash withholds Redis write credentials, check access to that database and its **Protect Credentials** setting with your account administrator. For deployments that use Box API keys or manual Redis credentials, use the original CLI profile. For a gateway installed before account discovery, use the original CLI version and profile or create a new deployment. See [dashboard sign-in](deployment.md#dashboard-sign-in).
 
-For an expired or used invitation, the owner can choose **New link** next to the member in **Team** or run `npx @upstash/mcp-box config --renew-invite Alex` with the member’s exact label. This revokes prior access and produces a new single-use link.
+On a deployment with local invitations, the owner can choose **New link** next to the member in **Team** or run `npx @upstash/mcp-box config --renew-invite Alex` with the member’s exact label. This revokes prior access and produces a new single-use link.
+
+## Two accounts have a deployment with the same name
+
+Run `npx @upstash/mcp-box login` and select the account or team you intend to manage. Then use the name explicitly, for example `npx @upstash/mcp-box dashboard weather` or `npx @upstash/mcp-box config weather --json`. If that account has no match or several matches, check the Boxes in the Console. Keep the same name when making and verifying a change.
+
+Omitting the name in a linked project keeps its original Box. Switching accounts leaves that link in place. A mismatched Box ID stops the update.
 
 ## Find the first error
 

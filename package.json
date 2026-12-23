@@ -1,6 +1,6 @@
 {
   "name": "@upstash/mcp-box",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Deploy local stdio and HTTP MCP servers to Upstash Box with a private dashboard, searchable docs and tool controls.",
   "license": "MIT",
   "author": "Upstash",

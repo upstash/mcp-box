@@ -162,13 +162,14 @@ class ConfigCLI(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def cli(self, *args, error=False, folder=None):
+    async def cli(self, *args, error=False, folder=None, command="config"):
+        before = self.redis.keys(self.state.auth_prefix + "session:*")
         p = await asyncio.create_subprocess_exec(
             "node",
             "--import",
             str(ROOT / "test/fixtures/config.mjs"),
             str(CLI),
-            "config",
+            command,
             *args,
             "--json",
             cwd=folder or self.project,
@@ -177,14 +178,360 @@ class ConfigCLI(unittest.IsolatedAsyncioTestCase):
             stderr=asyncio.subprocess.PIPE,
         )
         out, err = await asyncio.wait_for(p.communicate(), 15)
-        self.assertEqual(self.redis.keys(self.state.auth_prefix + "session:*"), [])
+        self.assertEqual(self.redis.keys(self.state.auth_prefix + "session:*"), before)
         self.assertNotRegex(
             (out + err).decode(),
-            r"secret-value|__Host-mcpbox|#invite=|redis-fixture|box-fixture",
+            r"secret-value|__Host-mcpbox|#invite=|redis-fixture|box-fixture|account-fixture|refresh-fixture",
         )
         self.assertEqual(p.returncode, 1 if error else 0, err or out)
         self.assertFalse(out if error else err)
         return json.loads(err if error else out)
+
+    def second_computer(self, team=True):
+        # Only a fresh OAuth login, with no project link, credentials or recovery record.
+        self.home = self.root / "laptop"
+        self.home.mkdir()
+        self.env["MCP_BOX_HOME"] = str(self.home)
+        for key in ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"]:
+            self.env.pop(key)
+        (self.home / ".upstash-login.json").write_text(
+            json.dumps(
+                {
+                    "client": "laptop",
+                    "access": "account-fixture",
+                    "refresh": "refresh-fixture",
+                    "expires": 4102444800000,
+                }
+            )
+        )
+        account = (
+            {"email": "other@example.com", "team_id": "team1", "team_role": "dev"}
+            if team
+            else {"email": "owner@example.com"}
+        )
+        self.env["TEST_ACCOUNT"] = json.dumps(account)
+
+        def hashed(*values):
+            return digest(json.dumps(values, separators=(",", ":")))
+
+        principal = (
+            hashed("upstash-team", "team1")
+            if team
+            else hashed("owner@example.com", "personal")
+        )
+        self.redis.hset(
+            self.state.prefix + "owner",
+            "team" if team else "owner",
+            hashed(
+                "box_demo",
+                "https://admin.invalid",
+                123,
+                "oauth",
+                "dep_" + "1" * 32,
+                "a" * 32,
+                principal,
+            ),
+        )
+
+    async def test_second_computer_personal_access_and_discovery(self):
+        self.second_computer(team=False)
+        result = await self.cli("--link", command="dashboard")
+        self.assertTrue(
+            result["url"].startswith("https://admin.invalid/login#dashboard=")
+        )
+        self.assertEqual(result["expiresIn"], 60)
+        self.assertEqual(
+            (await self.cli("demo", command="docs"))["url"],
+            "https://admin.invalid/docs",
+        )
+        self.assertEqual(
+            (await self.cli("demo", "--no-open", command="dashboard"))["url"],
+            "https://admin.invalid",
+        )
+        self.assertEqual(
+            (await self.cli("demo", "--rate-limit", "31"))["rateLimit"], 31
+        )
+        self.assertEqual([p.name for p in self.home.iterdir()], [".upstash-login.json"])
+        self.env["TEST_MODE"] = "multiple"
+        selection = await self.cli(command="dashboard", error=True)
+        self.assertEqual(selection["status"], "needs-selection")
+        self.assertEqual(selection["deployments"], ["demo", "other"])
+        self.env["TEST_ACCOUNT"] = json.dumps({"email": "another@example.com"})
+        self.assertIn(
+            "access denied",
+            (await self.cli("demo", "--link", command="dashboard", error=True))[
+                "error"
+            ],
+        )
+
+    async def test_same_name_uses_signed_in_team_without_relinking_personal_project(
+        self,
+    ):
+        personal = json.loads((self.home / "box_demo.json").read_text())
+        login = personal["dashboard"]
+        login.update(
+            upstashAuth="oauth",
+            deploymentId="dep_" + "2" * 32,
+            redisId="db-personal",
+            url="https://personal.invalid",
+        )
+        self.second_computer()
+        local = self.home / "box_personal.json"
+        local.write_text(json.dumps(personal))
+        recovery = self.home / "recovery"
+        recovery.mkdir()
+        receipt = recovery / (login["deploymentId"] + ".json")
+        receipt.write_text(
+            json.dumps(
+                dict(
+                    login,
+                    hash="hash",
+                    principal="personal-owner",
+                    excludedFiles=[],
+                    project={"root": str(self.project), "boxId": "box_personal"},
+                )
+            )
+        )
+        before = {path: path.read_bytes() for path in (local, receipt)}
+
+        # A folder link is an explicit Box identity, never a reason to switch a write.
+        err = await self.cli("--rate-limit", "95", error=True)
+        self.assertIn("does not match", err["error"])
+        self.assertFalse(self.writes)
+        self.assertEqual(
+            (await self.cli(command="docs"))["url"], "https://personal.invalid/docs"
+        )
+        # A name, however, belongs to the signed-in team.
+        self.assertEqual(
+            (await self.cli("demo", command="docs"))["url"],
+            "https://admin.invalid/docs",
+        )
+        self.assertEqual(
+            (await self.cli(command="docs", folder=self.root))["url"],
+            "https://admin.invalid/docs",
+        )
+        link = await self.cli("demo", "--link", command="dashboard")
+        self.assertTrue(
+            link["url"].startswith("https://admin.invalid/login#dashboard=")
+        )
+        view = await self.cli("demo", "--rate-limit", "33")
+        self.assertEqual(view["teamRole"], "dev")
+        self.assertEqual(self.store.tool("")["rpm"], 33)
+        self.assertEqual(self.writes, ["/api/policy"])
+        self.assertFalse((self.home / "box_demo.json").exists())
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    async def test_named_dashboard_fails_closed_on_ambiguous_missing_or_revoked_account(
+        self,
+    ):
+        saved = (self.home / "box_demo.json").read_text()
+        self.second_computer()
+        # An exported key and matching local API-key record must never rescue
+        # a failed OAuth lookup, even if the other account has a working Box.
+        (self.home / "box_demo.json").write_text(saved)
+        self.env.update(
+            UPSTASH_REDIS_REST_URL="https://fixture.upstash.io",
+            UPSTASH_REDIS_REST_TOKEN="redis-fixture",
+        )
+        for mode, reason in [
+            ("duplicate", "Multiple Boxes"),
+            ("empty", "No matching"),
+            ("removed", "access denied"),
+        ]:
+            self.env["TEST_MODE"] = mode
+            for cmd, args in [
+                ("dashboard", ["--link"]),
+                ("docs", []),
+                ("config", ["--rate-limit", "99"]),
+            ]:
+                response = await self.cli("demo", *args, command=cmd, error=True)
+                self.assertIn(reason, response["error"])
+        self.assertFalse(self.writes)
+        self.assertEqual(self.store.tool("")["rpm"], 0)
+        self.assertFalse(self.redis.keys(self.state.auth_prefix + "link:*"))
+
+    async def test_team_login_permissions_and_revocation_from_a_second_computer(self):
+        self.second_computer()
+        self.assertFalse((await self.cli("demo"))["canSwitchOAuth"])
+        access = await self.cli("demo", "--team")
+        self.assertEqual(access["managedBy"], "upstash")
+        self.assertEqual(access["teamRole"], "dev")
+        self.assertEqual(
+            (await self.cli("demo", "--rate-limit", "17"))["rateLimit"], 17
+        )
+        await self.cli("demo", "--disable-tool", "get_forecast")
+        self.assertIn(
+            "403",
+            (await self.cli("demo", "--feature", "publicDocs=off", error=True))[
+                "error"
+            ],
+        )
+        self.assertIn(
+            "403",
+            (
+                await self.cli(
+                    "demo",
+                    "--oauth",
+                    "clerk",
+                    "--issuer",
+                    "https://auth.example.com",
+                    error=True,
+                )
+            )["error"],
+        )
+        self.assertIn(
+            "Console", (await self.cli("demo", "--invite", "Alex", error=True))["error"]
+        )
+        result = await self.cli("--link", command="dashboard")
+        token = result["url"].split("#dashboard=")[1]
+        url = self.env["TEST_DASHBOARD"]
+        headers = {"Origin": "https://admin.invalid", "X-MCP-Box": "dashboard"}
+
+        async def redeem():
+            return await self.client.post(
+                url + "api/verify",
+                headers=headers,
+                json={"token": token, "role": "owner"},
+            )
+
+        response = await redeem()
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await redeem()).status, 401)
+        cookie = response.cookies["__Host-mcpbox"]
+        self.assertEqual(int(cookie["max-age"]), 900)
+        key = self.state.auth_prefix + "session:" + digest(cookie.value)
+        self.assertTrue(0 < self.redis.ttl(key) <= 900)
+        headers["Cookie"] = "__Host-mcpbox=" + cookie.value
+        overview = await (
+            await self.client.get(url + "api/overview", headers=headers)
+        ).json()
+        self.assertEqual(overview["teamRole"], "dev")
+        self.assertEqual(overview["teamName"], "Acme | Engineering")
+        self.assertNotIn("private@example.com", self.redis.get(key))
+        self.assertNotIn("Other account", self.redis.get(key))
+        self.assertNotIn(
+            "teamName", await (await self.client.get(url + "api/docs")).json()
+        )
+        self.assertFalse(overview["isOwner"])
+        self.assertEqual(
+            (await self.client.get(url + "api/team", headers=headers)).status, 403
+        )
+        self.assertEqual(
+            (await self.client.get(url + "api/settings", headers=headers)).status, 200
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    url + "api/features", json={"publicDocs": False}, headers=headers
+                )
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    url + "api/settings", json={"oauth": None}, headers=headers
+                )
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    url + "api/team/invite", json={"label": "test"}, headers=headers
+                )
+            ).status,
+            403,
+        )
+        old_page = await self.client.get(
+            url + "team", headers=headers, allow_redirects=False
+        )
+        self.assertEqual(old_page.status, 302)
+        self.assertEqual(old_page.headers["Location"], "/settings")
+        shell = await (await self.client.get(url + "settings", headers=headers)).text()
+        self.assertIn('data-team-role="dev"', shell)
+        self.assertNotIn("Acme | Engineering", shell)
+        self.env["TEST_MODE"] = "removed"
+        await self.cli("--link", command="dashboard", error=True)
+        self.redis.delete(key)
+        self.assertEqual(
+            (await self.client.get(url + "api/overview", headers=headers)).status, 401
+        )
+        self.env.pop("TEST_MODE")
+        for role in ["admin", "owner"]:
+            self.env["TEST_ACCOUNT"] = json.dumps(
+                {"email": "admin@example.com", "team_id": "team1", "team_role": role}
+            )
+            self.assertEqual((await self.cli("demo", "--team"))["teamRole"], role)
+            self.assertFalse(
+                (await self.cli("demo", "--feature", "publicDocs=off"))["features"][
+                    "publicDocs"
+                ]
+            )
+            await self.cli("demo", "--invite", "Bob", error=True)
+        self.assertFalse(self.redis.exists(self.state.prefix + "members"))
+
+    async def test_team_sign_in_with_manual_redis_uses_the_upstash_role(self):
+        record = json.loads((self.home / "box_demo.json").read_text())
+        record["dashboard"]["upstashAuth"] = "oauth"
+        self.assertNotIn("redisId", record["dashboard"])
+        self.second_computer()
+        (self.home / "box_demo.json").write_text(json.dumps(record))
+        self.env.update(
+            UPSTASH_REDIS_REST_URL="https://fixture.upstash.io",
+            UPSTASH_REDIS_REST_TOKEN="redis-fixture",
+        )
+        self.assertEqual((await self.cli("demo", "--team"))["teamRole"], "dev")
+        await self.cli("demo", "--invite", "Alex", error=True)
+        self.assertFalse(self.redis.exists(self.state.prefix + "members"))
+
+    async def test_team_name_is_optional_for_login(self):
+        self.second_computer()
+        self.env["TEST_MODE"] = "names-unavailable"
+        result = await self.cli("--link", command="dashboard")
+        url = self.env["TEST_DASHBOARD"]
+        headers = {"Origin": "https://admin.invalid", "X-MCP-Box": "dashboard"}
+        response = await self.client.post(
+            url + "api/verify",
+            headers=headers,
+            json={"token": result["url"].split("#dashboard=")[1]},
+        )
+        self.assertEqual(response.status, 200)
+        headers["Cookie"] = "__Host-mcpbox=" + response.cookies["__Host-mcpbox"].value
+        overview = await (
+            await self.client.get(url + "api/overview", headers=headers)
+        ).json()
+        self.assertEqual(overview["teamRole"], "dev")
+        self.assertFalse(overview["teamName"])
+
+    async def test_team_discovery_rejects_unverified_access_and_misrouted_links(self):
+        self.second_computer()
+        valid = json.loads(self.env["TEST_ACCOUNT"])
+        for overrides in [
+            {"team_id": "other"},
+            {"team_role": "finance"},
+            {"team_role": "readonly"},
+            {"team_role": "unknown"},
+            {"team_role": None},
+            {"read_only": True},
+            {"blocked": True},
+        ]:
+            self.env["TEST_ACCOUNT"] = json.dumps(dict(valid, **overrides))
+            await self.cli("demo", "--link", command="dashboard", error=True)
+        self.env["TEST_ACCOUNT"] = json.dumps(valid)
+        for mode in [
+            "wrong-host",
+            "wrong-db",
+            "changed",
+            "rotated",
+            "manual",
+            "malformed",
+        ]:
+            self.env["TEST_MODE"] = mode
+            error = await self.cli("demo", "--link", command="dashboard", error=True)
+            self.assertNotIn("private-data", str(error))
+        self.assertFalse(self.redis.keys(self.state.auth_prefix + "link:*"))
+        self.assertFalse(self.writes)
 
     async def test_cli_controls_and_analytics(self):
         view = await self.cli()

@@ -552,11 +552,13 @@ class Controls(unittest.IsolatedAsyncioTestCase):
                 "{}",
                 session,
                 "owner-" + session,
+                "team-" + session,
             ]
             return self.redis.eval(commit, 5, *keys, *args)
 
         await first.update("catalog", {"tools": ["original"]})
         self.assertEqual(bind("first"), 1)
+        self.assertEqual(self.redis.hget(prefix + "owner", "team"), "team-first")
         self.assertEqual(self.redis.ttl(first.policy), -1)
         self.assertEqual(bind("first"), 0)
         await first.save_runtime(
@@ -579,6 +581,7 @@ class Controls(unittest.IsolatedAsyncioTestCase):
             (await other.read_policy())["catalog"], {"tools": ["original"]}
         )
         self.assertEqual(bind("second", "held", "owner-first", raw), 1)
+        self.assertEqual(self.redis.hget(prefix + "owner", "team"), "team-second")
         self.assertEqual((await other.read_policy())["catalog"], {"tools": ["new"]})
         await other.update("catalog", {"tools": ["latest"]})
         await first.update("catalog", {"tools": ["stale"]})

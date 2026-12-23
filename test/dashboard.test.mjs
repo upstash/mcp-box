@@ -165,6 +165,7 @@ test("dashboard dry-run previews options and never prints Redis credentials", ()
 test("dashboard assets are installed independently of the MCP command", async () => {
   const files = new Map();
   await installDashboard(async (k, v) => files.set(k, v), {
+    redisId: "db-test",
     deploymentId: "dep_" + "1".repeat(32),
     sessionId: "2".repeat(32),
     admin: "https://admin.example.invalid",
@@ -191,6 +192,7 @@ test("dashboard assets are installed independently of the MCP command", async ()
   ])
     assert(files.get(file)?.length > 0);
   assert.equal(files.size, 16);
+  assert.equal(JSON.parse(files.get("dashboard.json")).redisId, "db-test");
   assert.doesNotMatch(
     files.get("dashboard.json"),
     /never-upload-this|attachHeaders/,
@@ -234,7 +236,7 @@ test("dashboard and docs use the verified dashboard origin", async () => {
         path: "/mcp",
         dashboard: { ...dashboardLogin, ...login, upstashAuth: "oauth" },
       });
-      assert.deepEqual(await dashboardAccess(row, box), { url: admin.url });
+      assert.deepEqual(await dashboardAccess(login, box), { url: admin.url });
       const endpoint = await resolveEndpoint(row, box, false);
       assert.equal(endpoint.dashboardUrl, admin.url);
       assert.equal(endpoint.docsUrl, admin.url + "/docs");
@@ -244,12 +246,12 @@ test("dashboard and docs use the verified dashboard origin", async () => {
           provisionDashboard(box, admin.port),
           /sign-in URL/,
         );
-        await assert.rejects(dashboardAccess(row, box), /changed/);
+        await assert.rejects(dashboardAccess(login, box), /changed/);
         assert.equal((await resolveEndpoint(row, box)).docsUrl, undefined);
         admin[key] = false;
       }
       admin.created_at++;
-      await assert.rejects(dashboardAccess(row, box), /changed/);
+      await assert.rejects(dashboardAccess(login, box), /changed/);
     } finally {
       if (prior === undefined) delete process.env.MCP_BOX_HOME;
       else process.env.MCP_BOX_HOME = prior;

@@ -27,8 +27,10 @@ Only deploy code you trust. It can access the runtime secrets and database. [Box
 Choose **Copy agent prompt** in the dashboard and paste it into Claude Code, Codex or another coding agent on the deployment machine. Ask it to list the tools. With the weather sample, try “Will I need an umbrella in Istanbul tomorrow?”
 
 - **MCP server** is the URL for clients. It requires a bearer token by default. To share access securely, [retrieve the token locally](docs/deployment.md#access-and-secrets) or [configure OAuth](docs/deployment.md#gateway-oauth). Keep secrets out of chat.
-- **Dashboard** is private. Reopen it with `npx @upstash/mcp-box dashboard` to manage tools, limits and team access. If you signed out of the CLI, the browser prompts you to sign in to Upstash again.
+- **Dashboard** is private. With the default setup, run `npx @upstash/mcp-box dashboard` from any computer and sign in to the Upstash account or team that owns the deployment. Manage [team access](docs/dashboard.md#sign-in-and-team-access) in the Upstash Console. Personal deployments use invitations.
 - **Docs** shows enabled tools and their inputs. It's public by default. For sensitive tool metadata, deploy with `npx @upstash/mcp-box deploy --no-public-docs` or turn off **Public docs** in Settings.
+
+If two accounts have a server named `weather`, run `npx @upstash/mcp-box dashboard weather` to open the one in your signed-in account. The same rule applies to `docs weather` and `config weather`. Omit the name to use the deployment linked to your project folder.
 
 ## Update
 

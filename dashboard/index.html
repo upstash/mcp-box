@@ -399,6 +399,34 @@
             </section>
             <p role="status" id="settings-message"></p>
           </div>
+          <section
+            class="panel settings-body"
+            id="upstash-team"
+            hidden
+            aria-labelledby="dashboard-access-title"
+          >
+            <div>
+              <h2 id="dashboard-access-title">Dashboard access</h2>
+              <p>Managed by your Upstash team.</p>
+            </div>
+            <dl>
+              <div id="team-name-field">
+                <dt>Team</dt>
+                <dd id="team-name" dir="auto"></dd>
+              </div>
+              <div>
+                <dt>Your role</dt>
+                <dd id="team-role"></dd>
+              </div>
+            </dl>
+            <a
+              href="https://console.upstash.com/account/members"
+              target="_blank"
+              rel="noopener noreferrer"
+              ><span id="team-action">Manage team</span>
+              <span aria-hidden="true">↗</span></a
+            >
+          </section>
         </div>
         <div id="inventory">
           <div id="history" class="panel" hidden>

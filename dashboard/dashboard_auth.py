@@ -1,4 +1,4 @@
-"""One-time links for CLI owners and dashboard members. Redis holds only token hashes."""
+"""One-time dashboard links and role-bound sessions. Redis keys use token hashes."""
 
 import asyncio
 import hashlib
@@ -8,6 +8,12 @@ from pathlib import Path
 
 from aiohttp import ClientError, web
 
+TEAM_ROLE = web.RequestKey("team_role", str)
+TEAM_NAME = web.RequestKey("team_name", str)
+TEAM_ADMIN, TEAM_DEV, TEAM_OWNER = 3, 4, 5
+TEAM_ROLES = {TEAM_ADMIN: "admin", TEAM_DEV: "dev", TEAM_OWNER: "owner"}
+ROLES = (1, 2, *TEAM_ROLES)
+TEAM_TTL = 900
 OWNER = web.RequestKey("dashboard_owner", bool)
 PAGES = ("/", "/activity", "/settings", "/team", "/docs")
 COOKIE = "__Host-mcpbox"
@@ -62,24 +68,35 @@ redis.call('SREM', KEYS[5], ARGV[1])
 return 'ok'
 """
 
-# Only the authenticated CLI can issue an owner link. The browser supplies
-# just a random token. Its associated role always comes from Redis.
+# The browser supplies just a random token. Its role comes from the
+# Redis record issued by the CLI or a personal dashboard invitation.
 VERIFY = """
 local record = redis.call('GET', KEYS[1])
 if not record then return 0 end
 local subject, grant = string.match(record, '^([^|]+)|(.+)$')
 local owner = redis.call('HGET', KEYS[2], 'owner')
 if not owner or not subject then return 0 end
-if grant == 'owner' then
+local team = redis.call('HGET', KEYS[2], 'team')
+local role = 1
+if team then
+  if subject ~= team then return 0 end
+  local scope, name = string.match(grant, '^([^|]+)|(.*)$')
+  if scope == 'team-admin' then role = 3
+  elseif scope == 'team-dev' then role = 4
+  elseif scope == 'team-owner' then role = 5
+  else return 0 end
+  if ARGV[1] == 'check' then return {role, name} end
+elseif grant == 'owner' then
   if subject ~= owner then return 0 end
+  role = 2
 elseif redis.call('HGET', KEYS[3], subject) ~= grant then return 0 end
 if ARGV[1] == 'consume' then
   redis.call('DEL', KEYS[1])
-  if not redis.call('SET', KEYS[4], record, 'EX', ARGV[2], 'NX') then return 0 end
-  if grant ~= 'owner' then redis.call('SADD', KEYS[5], subject) end
+  local ttl = team and ARGV[3] or ARGV[2]
+  if not redis.call('SET', KEYS[4], record, 'EX', ttl, 'NX') then return 0 end
+  if role == 1 then redis.call('SADD', KEYS[5], subject) end
 end
-if grant == 'owner' then return 2 end
-return 1
+return role
 """
 
 REMOVE = """
@@ -126,9 +143,14 @@ class DashboardAuth:
         key = self.session_key(request)
         if not key:
             return 0
-        return await self.execute(
+        result = await self.execute(
             "EVAL", VERIFY, 3, key, self.owner, self.members, "check"
         )
+        if isinstance(result, list):
+            role, name = result
+            request[TEAM_NAME] = name
+            return role
+        return result
 
     @web.middleware
     async def guard(self, request, handler):
@@ -153,7 +175,7 @@ class DashboardAuth:
                     role = await self.role(request)
                 except web.HTTPServiceUnavailable:
                     role = 0
-                if role not in (1, 2):
+                if role not in ROLES:
                     # During first deployment the shell is checked before policy
                     # initialization. The catalog API always requires a valid policy.
                     await self.store.restore()
@@ -161,16 +183,23 @@ class DashboardAuth:
                         return web.FileResponse(Path(__file__).with_name("docs.html"))
             else:
                 role = await self.role(request)
-            if role not in (1, 2):
+            if role not in ROLES:
                 if path in PAGES:
                     return web.FileResponse(Path(__file__).with_name("signin.html"))
                 raise web.HTTPUnauthorized()
-            if path in ("/team", "/settings") and role != 2:
+            if path in ("/team", "/settings") and role == 1:
                 return web.Response(status=302, headers={"Location": "/"})
-            request[OWNER] = role == 2
+            if path == "/team" and role in TEAM_ROLES:
+                return web.Response(status=302, headers={"Location": "/settings"})
+            request[OWNER] = role in (2, TEAM_ADMIN, TEAM_OWNER)
+            if role in TEAM_ROLES:
+                request[TEAM_ROLE] = TEAM_ROLES[role]
+            # Upstash teams use Console membership exclusively. Even an admin
+            # cannot issue an independent guest invite on a team deployment.
             if (
-                path.startswith(("/api/team", "/api/settings", "/api/features"))
-                and role != 2
+                (path.startswith("/api/team") and role != 2)
+                or (path == "/api/settings" and role == 1)
+                or (path == "/api/features" and not request[OWNER])
             ):
                 raise web.HTTPForbidden()
         return await handler(request)
@@ -221,15 +250,16 @@ class DashboardAuth:
             self.active,
             "consume",
             SESSION_TTL,
+            TEAM_TTL,
         )
-        if role not in (1, 2):
+        if role not in ROLES:
             raise web.HTTPUnauthorized()
         response = web.json_response({"ok": True})
         response.set_cookie(
             COOKIE,
             session,
             path="/",
-            max_age=SESSION_TTL,
+            max_age=TEAM_TTL if role in TEAM_ROLES else SESSION_TTL,
             secure=True,
             httponly=True,
             samesite="Lax",

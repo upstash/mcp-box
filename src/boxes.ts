@@ -1,5 +1,6 @@
 import {
-  deploymentOwner,
+  type DashboardLogin,
+  deploymentIdentity,
   lockDeployment,
   reserveDatabase,
   rollbackDatabase,
@@ -101,12 +102,7 @@ export async function lookup(name: string, auth?: Plan["upstashAuth"]) {
     );
   return found[0];
 }
-export async function dashboardAccess(row: BoxData, box: Box) {
-  const login = (await load(row.id))?.dashboard;
-  if (!login)
-    throw Error(
-      "No local dashboard login. Use the original MCP_BOX_HOME for this deployment.",
-    );
+export async function dashboardAccess(login: DashboardLogin, box: Box) {
   if (!matchesDashboard((await box.listPublicURLs()).publicURLs, login))
     throw Error(
       "Dashboard URL or protection changed. Refusing to use saved credentials.",
@@ -317,7 +313,7 @@ export async function deploy(
       : undefined;
   report("Checking deployment name");
   checkDeploymentName(p.name, await wait(list(plan.upstashAuth)));
-  const principal = await deploymentOwner(plan.upstashAuth);
+  const { principal, team } = await deploymentIdentity(plan.upstashAuth);
   const tar = join(temp, "app.tar.gz");
   if (plan.source) {
     report(
@@ -476,6 +472,7 @@ export async function deploy(
     };
     await wait(
       installDashboard(write, {
+        redisId,
         deploymentId,
         sessionId,
         url: origin + p.path,
@@ -627,6 +624,7 @@ export async function deploy(
         principal,
         recovery,
         lock?.lease,
+        team,
       );
       if (plan.source)
         await rememberProject(plan.source.root, box.id, dashboard).catch(() =>

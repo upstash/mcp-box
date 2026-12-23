@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Open the dashboard from another computer with `npx @upstash/mcp-box dashboard`. Sign in to the Upstash account or team that owns the deployment. No project checkout or copied credentials are required.
+- Cross-device access requires a fresh deployment with Upstash browser login and a Redis database created or selected by ID. A code update on a 0.3.x Box keeps the original gateway. Box API key and manual Redis setups still require the original CLI profile.
+- Named `dashboard`, `docs` and `config` commands use the signed-in account even when a different project with the same name is saved locally. Unnamed commands keep the folder link.
+- Upstash team deployments show the team and role in **Settings → Dashboard access**. Manage membership in the Upstash Console. Owners and admins have full dashboard access. Developers can manage tools, limits and server settings. Team browser sessions last 15 minutes. Personal deployments keep invitations and 24-hour sessions.
+
 ## 0.3.0
 
 ### Deployment changes

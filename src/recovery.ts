@@ -445,6 +445,7 @@ export async function commitDeployment(
   principal: string,
   restore?: Restore,
   lease?: string,
+  team?: string,
 ) {
   const key = deploymentId.parse(login.deploymentId);
   const prefix = "mcp-box:{" + key + "}:";
@@ -505,6 +506,7 @@ export async function commitDeployment(
     values,
     next.sessionId,
     ownerId(id, login, principal),
+    team ? ownerId(id, login, team) : "",
   ];
   let result;
   try {

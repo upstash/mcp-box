@@ -9,6 +9,7 @@ import {
   LoginRequired,
   upstashRequest,
   oauthAccount,
+  teamDisplayName,
   type UpstashAuth,
 } from "./login.js";
 
@@ -113,17 +114,33 @@ export async function rollbackDatabase(
   return response.ok;
 }
 
-// Only the verified deployment principal can mint owner links. Automation
-// requires both authenticated Box access and the original Redis write access.
+// Keep deployment ownership per principal even when the dashboard is
+// shared with a team. Only the control plane supplies the current role.
+export async function deploymentIdentity(auth: UpstashAuth) {
+  if (auth === "box-api-key") return { principal: "automation" };
+  const account = await oauthAccount();
+  const principal = oauthOwner(account);
+  if (account.team === "personal") return { principal };
+  if (!["owner", "admin", "dev"].includes(account.role ?? ""))
+    throw Error(
+      "Dashboard access requires an Upstash Owner, Admin or Dev role.",
+    );
+  return {
+    principal,
+    team: digest(JSON.stringify(["upstash-team", account.team])),
+    teamId: account.team,
+    grant: "team-" + account.role,
+  };
+}
+
 export async function deploymentOwner(auth: UpstashAuth) {
-  if (auth === "box-api-key") return "automation";
-  return oauthOwner(await oauthAccount());
+  return (await deploymentIdentity(auth)).principal;
 }
 
 export function oauthOwner(account: Awaited<ReturnType<typeof oauthAccount>>) {
   if (account.readOnly || typeof account.email !== "string" || !account.email)
     throw new LoginRequired(
-      "Dashboard sign-in requires the deployment owner's Upstash account with write access.",
+      "Dashboard sign-in requires Upstash write access to the deployment account or team.",
     );
   return digest(JSON.stringify([account.email.toLowerCase(), account.team]));
 }
@@ -143,57 +160,66 @@ export function ownerId(id: string, login: DashboardLogin, principal: string) {
 }
 
 const ISSUE = `
-if redis.call('HGET',KEYS[1],'owner') ~= ARGV[1] then return 0 end
-if not redis.call('SET',KEYS[2],ARGV[1] .. '|owner','EX',60,'NX') then return 0 end
+local field = ARGV[2] == 'owner' and 'owner' or 'team'
+if redis.call('HGET',KEYS[1],field) ~= ARGV[1] then return 0 end
+if not redis.call('SET',KEYS[2],ARGV[1] .. '|' .. ARGV[2],'EX',60,'NX') then return 0 end
 return 1`;
 
-async function issueOwnerAccess(
+async function issueDashboardAccess(
   id: string,
   login: DashboardLogin,
   kind: "link" | "session",
 ) {
-  const principal = await deploymentOwner(login.upstashAuth);
+  const identity = await deploymentIdentity(login.upstashAuth);
   const box = await getBox(id, login.upstashAuth);
   const previews = (await box.listPublicURLs()).publicURLs;
   if (!login.url.startsWith("https://") || !matchesDashboard(previews, login))
     throw Error(
       "Dashboard URL or protection changed. Refusing to issue a login link.",
     );
-  const redis = await originalDatabase(login);
+  const [redis, name] = await Promise.all([
+    originalDatabase(login),
+    kind === "link" && identity.teamId ? teamDisplayName(identity.teamId) : "",
+  ]);
   const token = randomBytes(32).toString("base64url");
   protect(token);
   const prefix = `mcp-box:{${login.deploymentId}}:`;
   const key =
     prefix + "auth:" + login.sessionId + ":" + kind + ":" + digest(token);
-  const owner = ownerId(id, login, principal);
+  // The creator still owns local recovery and deploy operations. Only the
+  // dashboard follows the team's current role, checked on every new session.
+  // The display name expires with the link/session and never determines access.
+  const grant = identity.team ? identity.grant + "|" + name : "owner";
+  const subject = ownerId(id, login, identity.team ?? identity.principal);
   const issued = await command(redis, [
     "EVAL",
     ISSUE,
     2,
     prefix + "owner",
     key,
-    owner,
+    subject,
+    grant,
   ]);
   if (issued !== 1)
     throw Error(
       "Dashboard access denied. Check the deployment owner and Upstash team.",
     );
-  return { token, redis, key, owner };
+  return { token, redis, key, record: subject + "|" + grant };
 }
 
 export async function dashboardLink(id: string, login: DashboardLogin) {
-  const { token } = await issueOwnerAccess(id, login, "link");
+  const { token } = await issueDashboardAccess(id, login, "link");
   return login.url + "/login#dashboard=" + token;
 }
 
-// CLI requests use the dashboard's owner checks without creating a 24-hour
+// CLI requests use the dashboard's permission checks without creating a
 // browser session. The 60-second expiry also bounds interruptions and outages.
 export async function withDashboardSession<T>(
   id: string,
   login: DashboardLogin,
   run: (cookie: string) => Promise<T>,
 ) {
-  const { token, redis, key, owner } = await issueOwnerAccess(
+  const { token, redis, key, record } = await issueDashboardAccess(
     id,
     login,
     "session",
@@ -201,7 +227,7 @@ export async function withDashboardSession<T>(
   try {
     return await run("__Host-mcpbox=" + token);
   } finally {
-    await releaseDatabase(redis, owner + "|owner", key).catch(() => {});
+    await releaseDatabase(redis, record, key).catch(() => {});
   }
 }
 
@@ -219,7 +245,7 @@ export async function originalDatabase(
   return redis;
 }
 
-// The same dashboard owner may update the server, without resetting any policy.
+// Updating code requires the original deployer, even for a team dashboard.
 export async function lockDeployment(
   id: string,
   login: DashboardLogin,
@@ -234,7 +260,7 @@ export async function lockDeployment(
     (await command(redis, ["HGET", prefix + "owner", "owner"])) !==
     ownerId(id, login, principal)
   )
-    throw Error("Only the original dashboard owner can redeploy this server.");
+    throw Error("Only the original deployment owner can redeploy this server.");
   const lease = randomBytes(16).toString("hex");
   if ((await command(redis, ["SET", key, lease, "NX", "EX", 1800])) !== "OK")
     throw Error("Another redeployment is in progress. Try again later.");

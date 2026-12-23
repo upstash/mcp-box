@@ -8,7 +8,14 @@ import {
 import { Command, CommanderError, Option } from "commander";
 import { getBox } from "./control.js";
 import { configCommand, configure } from "./config.js";
-import { login, LoginRequired, logout, whoami, openBrowser } from "./login.js";
+import {
+  hasOAuthSession,
+  login,
+  LoginRequired,
+  logout,
+  whoami,
+  openBrowser,
+} from "./login.js";
 import { cleanupProviderTools } from "./provider-cli.js";
 import { claimWorkOS, savedWorkOS } from "./workos.js";
 import { followLogs, withDeploymentProgress, type Report } from "./logs.js";
@@ -22,6 +29,11 @@ import {
   review,
 } from "./presentation.js";
 import { dashboardLink } from "./dashboard-login.js";
+import {
+  accountDashboards,
+  discoverDashboard,
+  namedDashboard,
+} from "./dashboard-discovery.js";
 import {
   connectClaude,
   discover,
@@ -835,27 +847,68 @@ function showDashboardLink(name: string, link: string, print: boolean) {
   );
 }
 
-async function selectDashboard(name?: string) {
-  if (name) return dashboardByName(name);
-  const choices = await dashboardChoices(process.cwd());
-  if (!choices.length)
-    throw Error(
-      "No deployments saved here. Run this on the computer you deployed from.",
-    );
-  if (choices.length === 1) return choices[0];
+async function pickDashboard(
+  choices: { id: string; name: string; hint?: string }[],
+) {
+  if (choices.length === 1) return choices[0].id;
   if (!terminal())
-    throw Error("Multiple deployments found. Specify a deployment name.");
+    throw new ActionRequired(
+      "Multiple deployments found. Specify a deployment name.",
+      {
+        status: "needs-selection",
+        action: "Specify a deployment name.",
+        deployments: choices.map((c) => c.name),
+      },
+    );
   const { ui } = await import("./prompts.js");
   const id = await ui.select({
     message: "Choose a deployment",
-    options: choices.map(({ id, login }) => ({
+    options: choices.map(({ id, name, hint }) => ({
       value: id,
-      label: printable(login.name),
-      hint: new URL(login.url).host,
+      label: printable(name),
+      hint,
     })),
   });
-  if (ui.isCancel(id)) return;
-  return choices.find((item) => item.id === id);
+  if (!ui.isCancel(id)) return id;
+}
+
+async function selectDashboard(name: string | undefined, docs: boolean) {
+  if (name !== undefined) return namedDashboard(name, docs);
+
+  // An implicit project selection stays pinned to the linked Box.
+  const linked = await dashboardChoices(process.cwd(), true);
+  const local =
+    linked.length || (await hasOAuthSession())
+      ? linked
+      : await dashboardChoices(process.cwd());
+  if (
+    local.length &&
+    (linked.length ||
+      docs ||
+      local.every((c) => c.login.upstashAuth === "box-api-key"))
+  ) {
+    const id = await pickDashboard(
+      local.map((c) => ({
+        id: c.id,
+        name: c.login.name,
+        hint: new URL(c.login.url).host,
+      })),
+    );
+    const saved = local.find((c) => c.id === id);
+    if (!saved) return;
+    if (!docs) {
+      const row = await lookup(saved.login.name, saved.login.upstashAuth);
+      if (row.id !== saved.id)
+        throw Error("The saved deployment does not match this Box.");
+    }
+    return saved;
+  }
+  const rows = await accountDashboards();
+  const id = await pickDashboard(
+    rows.map((r) => ({ id: r.id, name: nameOf(r), hint: r.status })),
+  );
+  const row = rows.find((r) => r.id === id);
+  if (row) return discoverDashboard(row);
 }
 
 for (const view of ["dashboard", "docs"] as const) {
@@ -863,6 +916,10 @@ for (const view of ["dashboard", "docs"] as const) {
   cli
     .command(view + " [name]")
     .description(docs ? "Open tool docs" : "Open the private dashboard")
+    .addHelpText(
+      "after",
+      "\nA name selects the signed-in account’s deployment. Omit it to use the linked project.",
+    )
     .addOption(
       new Option(
         "--link",
@@ -876,15 +933,14 @@ for (const view of ["dashboard", "docs"] as const) {
         opts: { link?: boolean; open: boolean },
       ) => {
         if (opts.link && !opts.open) throw Error("Use --link by itself.");
-        const saved = await selectDashboard(name);
-        if (!saved) {
-          if (!name) return;
-          throw Error(
-            `No saved deployment named "${printable(name)}" on this computer.`,
-          );
-        }
-        const { id, login: record } = saved;
         const open = opts.open && terminal() && !opts.link;
+        const saved = await selectDashboard(name, docs).catch(async (error) => {
+          if (!open || !(error instanceof LoginRequired)) throw error;
+          await login();
+          return selectDashboard(name, docs);
+        });
+        if (!saved) return;
+        const { id, login: record } = saved;
         if (docs) {
           // The docs page enforces its own visibility. Never issue a login link here.
           const base = new URL(record.url);
@@ -895,31 +951,14 @@ for (const view of ["dashboard", "docs"] as const) {
           if (open) openBrowser(url);
           return;
         }
-        // A cached session may also be revoked before its expiry. Retry the
-        // read-only lookup once, before issuing any dashboard credential.
-        const find = () => lookup(record.name, record.upstashAuth);
-        const row = await find().catch(async (error) => {
-          if (
-            !open ||
-            record.upstashAuth !== "oauth" ||
-            !(error instanceof LoginRequired)
-          )
-            throw error;
-          await login();
-          return find();
-        });
-        if (row.id !== id)
-          throw Error("The saved deployment does not match this Box.");
         if (opts.link || open) {
           const link = await dashboardLink(id, record);
           showDashboardLink(record.name, link, !!opts.link);
           return;
         }
-        const { url } = await dashboardAccess(
-          row,
-          await getBox(row.id, record.upstashAuth),
-        );
-        output({ url }, url);
+        const box = await getBox(id, record.upstashAuth);
+        const result = await dashboardAccess(record, box);
+        output(result, result.url);
       },
     );
 }

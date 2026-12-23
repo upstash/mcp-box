@@ -55,7 +55,6 @@ test("owner links bind the original account, team, preview and Redis without rec
     assert.deepEqual(await dashboardByName("demo"), { id, login });
     const account = {
       email: "owner@example.com",
-      team_id: "team",
       read_only: false,
     };
     const db = {
@@ -136,12 +135,14 @@ test("owner links bind the original account, team, preview and Redis without rec
     });
     assert.equal(writes.at(-1)[3], writes.at(-2)[4]);
     account.team_id = "wrong";
+    account.team_role = "admin";
     await assert.rejects(
       withDashboardSession(id, login, async () => assert.fail("wrong team")),
       /access denied/,
     );
     await assert.rejects(issue(), /access denied/);
-    account.team_id = "team";
+    delete account.team_id;
+    delete account.team_role;
     account.email = "other@example.com";
     await assert.rejects(issue(), /access denied/);
     account.email = "owner@example.com";
@@ -158,6 +159,9 @@ test("owner links bind the original account, team, preview and Redis without rec
     db.eviction = true;
     await assert.rejects(issue(), /disable eviction/);
     db.eviction = false;
+    db.rest_token = "";
+    await assert.rejects(issue(), /Redis write credentials/);
+    db.rest_token = "fake-redis-write";
     db.endpoint = "other.upstash.io";
     await assert.rejects(issue(), /original Redis/);
     assert.equal(writes.length, count);

@@ -133,6 +133,7 @@ try {
     "docs/assets/docs.png",
     "docs/assets/environment.png",
     "docs/assets/team.png",
+    "docs/assets/team-admin.png",
     "dashboard/discovery.py",
     "dashboard/oauth_routes.py",
     "dashboard/provider_auth.py",

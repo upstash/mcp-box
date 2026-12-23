@@ -580,6 +580,13 @@ function renderRoute() {
   $("current-view").textContent = title;
   $("loading").setAttribute("aria-label", "Loading " + title.toLowerCase());
 }
+const canManage = (info) => info.isOwner || info.teamRole === "dev";
+function allowedView(info, path) {
+  if (!canManage(info) && ["/team", "/settings"].includes(path)) return "/";
+  if (path === "/team" && info.teamRole) return "/settings";
+  if (path === "/activity" && !hasActivity(info)) return "/";
+  return path;
+}
 function renderHeader(info) {
   header = info;
   // The docs endpoint only returns a catalog after Redis has responded.
@@ -589,7 +596,9 @@ function renderHeader(info) {
   $("storage").classList.toggle("offline", !ready);
   $("content").hidden = false;
   $("content").inert = false;
-  document.body.toggleAttribute("data-member", !info.isOwner);
+  document.body.toggleAttribute("data-member", !canManage(info));
+  if (info.teamRole) document.body.dataset.teamRole = info.teamRole;
+  else delete document.body.dataset.teamRole;
   document.body.toggleAttribute("data-no-activity", !hasActivity(info));
   renderRoute();
   $("name").textContent = info.name;
@@ -719,7 +728,9 @@ async function loadDocs() {
     const docs = await response.json();
     if (request.signal.aborted) return;
     // The public catalog doesn't carry dashboard roles or feature flags.
-    docs.isOwner = !document.body.hasAttribute("data-member");
+    docs.teamRole = document.body.dataset.teamRole;
+    docs.isOwner =
+      !document.body.hasAttribute("data-member") && docs.teamRole !== "dev";
     docs.activityEnabled = !document.body.hasAttribute("data-no-activity");
     renderHeader(docs);
     renderDocs(docs, copy);
@@ -764,12 +775,10 @@ async function update(change, confirmation, refresh = false) {
     const initial = !data;
     data = await response.json();
     if (view === "/docs") return;
-    if (
-      (!data.isOwner && (settingsOpen || view === "/team")) ||
-      (activity && !data.features.activity)
-    ) {
-      history.replaceState(null, "", "/");
-      setView("/");
+    const target = allowedView(data, view);
+    if (target !== view) {
+      history.replaceState(null, "", target);
+      setView(target);
     }
     // Replacing table rows removes focus from the switch or dialog trigger.
     const trigger =
@@ -782,7 +791,7 @@ async function update(change, confirmation, refresh = false) {
     if (
       firstLoad &&
       view === "/" &&
-      data.isOwner &&
+      canManage(data) &&
       ["needs-configuration", "failed", "discovery-failed"].includes(
         data.status,
       )
@@ -920,12 +929,7 @@ function loadView() {
   if (settingsOpen) openSettings();
 }
 function navigate(path, replace = false, hash = "") {
-  if (
-    header &&
-    ((!header.isOwner && ["/team", "/settings"].includes(path)) ||
-      (path === "/activity" && !hasActivity(header)))
-  )
-    path = "/";
+  if (header) path = allowedView(header, path);
   const target = path + hash;
   if (location.pathname + location.hash !== target)
     history[replace ? "replaceState" : "pushState"](null, "", target);
@@ -1016,7 +1020,7 @@ async function teamRequest(path, body) {
       throw Error(
         {
           400: "Check the values. Reserved names, invalid variables and unsupported issuers cannot be saved.",
-          403: "Only the deployment owner can change these settings.",
+          403: "Your dashboard role does not allow this change.",
           409:
             path === "features"
               ? "Clear server and tool limits before hiding rate limits."
@@ -1128,6 +1132,7 @@ function memberList() {
 }
 $("member-filter").oninput = $("member-scope").onchange = memberList;
 async function showMembers() {
+  if (data.teamRole) return;
   const version = ++teamVersion;
   $("member-status").textContent = "";
   loadingMembers = true;
@@ -1233,6 +1238,18 @@ const statuses = {
 function syncView() {
   const state = data.status || "running";
   $("settings").hidden = !settingsOpen;
+  $("upstash-team").hidden = !data.teamRole;
+  if (settingsOpen && data.teamRole) {
+    $("team-name-field").hidden = !data.teamName;
+    $("team-name").textContent = data.teamName || "";
+    $("team-role").textContent = {
+      owner: "Owner",
+      admin: "Admin",
+      dev: "Developer",
+    }[data.teamRole];
+    $("team-action").textContent =
+      data.teamRole === "dev" ? "View team" : "Manage team";
+  }
   $("team").hidden = view !== "/team";
   $("client-prompt").hidden = state !== "running";
   $("inventory").hidden = !overview();
@@ -1240,14 +1257,14 @@ function syncView() {
   document.querySelector(".traffic").hidden =
     !overview() || !data.features.activity;
   $("setup").hidden = state === "running" || view === "/team";
-  $("configure").hidden = settingsOpen || !data.isOwner;
+  $("configure").hidden = settingsOpen || !canManage(data);
   $("setup-title").textContent =
     state === "needs-configuration"
       ? "Finish setting up this server"
       : statuses[state];
   $("setup-message").textContent =
     {
-      "needs-configuration": data.isOwner
+      "needs-configuration": canManage(data)
         ? "Add the required variables to start the server and discover its tools."
         : "Ask the deployment owner to supply the required variables.",
       starting: "The dashboard will update when startup finishes.",
@@ -1262,6 +1279,11 @@ function syncView() {
 }
 
 function section(view) {
+  if (
+    document.body.dataset.teamRole === "dev" &&
+    ["features", "access"].includes(view)
+  )
+    view = "environment";
   for (const button of $("sections").children) {
     const active = button.dataset.view === view;
     button.setAttribute("aria-pressed", String(active));
@@ -1405,7 +1427,7 @@ function settingsMessage(message) {
 }
 async function openSettings(refresh = false) {
   if (
-    !data.isOwner ||
+    !canManage(data) ||
     saving ||
     (settings && !refresh) ||
     !settingsOpen ||

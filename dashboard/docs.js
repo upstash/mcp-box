@@ -55,7 +55,7 @@ export function agentPrompt(d) {
   else
     parts.push(
       d.isOwner
-        ? "Capture the saved private Box bearer token from npx @upstash/mcp-box token " +
+        ? "On the deployment machine, capture the saved private Box bearer token from npx @upstash/mcp-box token " +
             d.name +
             " directly into the client’s secret store without displaying it. If secure capture is unavailable, ask me to configure it locally."
         : "Ask me to configure the bearer token locally in the client’s secret store.",
